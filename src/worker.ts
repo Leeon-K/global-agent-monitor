@@ -32,14 +32,19 @@ import {
   buildStatusBarSummary,
   compareBotItems,
   compareTasks,
+  extractPaneSessionIds,
   isResumableAgent,
   isToolOutputError,
   mapRawAgentState,
   MAX_TOOL_ACTIVITIES,
   normalizeBranchName,
+  normalizePathForMatch,
+  normalizeSessionId,
+  normalizeTerminalId,
   shortenPath,
   STALL_THRESHOLD_MS,
   summarizeToolPayload,
+  titlesMatch,
   truncateText
 } from './utils'
 
@@ -217,8 +222,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       const aliased = workspaceAliases.get(rawId)
       if (aliased && workspaces.has(aliased)) return aliased
     }
-    if (path) {
-      const byPath = pathToWorkspace.get(path)
+    const normPath = normalizePathForMatch(path)
+    if (normPath) {
+      const byPath = pathToWorkspace.get(normPath)
       if (byPath && workspaces.has(byPath)) return byPath
     }
     return rawId ?? null
@@ -363,17 +369,155 @@ export default function activate(orca: OrcaWorkerApi): void {
     const tasks: AgentTaskItem[] = []
     const workspacesWithLiveAgents = new Set<string>()
     const representedSessionIds = new Set<string>()
+    const representedSignatures: {
+      wsId: string | null
+      path: string | null
+      agent: string | null
+      titles: string[]
+    }[] = []
     const consumedCliKeys = new Set<string>()
 
-    // Index local CLI agents for enrichment/dedup with Host API liveAgents
+    const recordRepresentedIds = (
+      sessionId: string | null | undefined,
+      paneKey: string | null | undefined
+    ): void => {
+      const norm = normalizeSessionId(sessionId)
+      if (norm) representedSessionIds.add(norm)
+      for (const paneId of extractPaneSessionIds(paneKey)) {
+        representedSessionIds.add(paneId)
+      }
+    }
+
+    const agentsCompatible = (a: string | null | undefined, b: string | null | undefined): boolean => {
+      if (!a || !b) return true
+      return a.trim().toLowerCase() === b.trim().toLowerCase()
+    }
+
+    const workspacesMatch = (
+      wsIdA: string | null,
+      pathA: string | null,
+      wsIdB: string | null,
+      pathB: string | null
+    ): boolean => {
+      if (wsIdA && wsIdB && wsIdA === wsIdB) return true
+      const normA = normalizePathForMatch(pathA)
+      const normB = normalizePathForMatch(pathB)
+      if (normA && normB && normA === normB) return true
+      return false
+    }
+
+    const matchesRepresentedSignature = (
+      wsId: string | null,
+      wsPath: string | null,
+      agent: string | null,
+      candidateTitles: readonly (string | null | undefined)[]
+    ): boolean => {
+      return representedSignatures.some((sig) => {
+        if (!workspacesMatch(wsId, wsPath, sig.wsId, sig.path)) return false
+        if (!agentsCompatible(agent, sig.agent)) return false
+        return candidateTitles.some((cand) => sig.titles.some((existing) => titlesMatch(cand, existing)))
+      })
+    }
+
+    // Index `agent.listSessions` by normalized session ID for cross-source enrichment & dedup
+    const sessionsByNormId = new Map<string, SessionRecord>()
+    for (const s of sessions.values()) {
+      const norm = normalizeSessionId(s.sessionId)
+      if (norm) sessionsByNormId.set(norm, s)
+    }
+
+    const findMatchingSession = (
+      sessionId: string | null | undefined,
+      paneKey: string | null | undefined,
+      wsId: string | null,
+      wsPath: string | null,
+      agent: string | null,
+      candidateTitles: readonly (string | null | undefined)[]
+    ): SessionRecord | undefined => {
+      const norm = normalizeSessionId(sessionId)
+      if (norm && sessionsByNormId.has(norm)) return sessionsByNormId.get(norm)
+      for (const paneId of extractPaneSessionIds(paneKey)) {
+        if (sessionsByNormId.has(paneId)) return sessionsByNormId.get(paneId)
+      }
+      // Fallback match by normalized workspacePath/workspaceId + agent + title
+      for (const s of sessions.values()) {
+        const sNorm = normalizeSessionId(s.sessionId)
+        if (sNorm && representedSessionIds.has(sNorm)) continue
+        const sWsId = resolveWorkspaceId(s.workspaceId)
+        const sWsPath = sWsId ? (workspaces.get(sWsId)?.path ?? null) : null
+        if (!workspacesMatch(wsId, wsPath, sWsId, sWsPath)) continue
+        if (!agentsCompatible(agent, s.agent)) continue
+        if (candidateTitles.some((t) => titlesMatch(t, s.title))) {
+          return s
+        }
+      }
+      return undefined
+    }
+
+    // Index local CLI agents by normalized sessionId, paneKey UUIDs, terminalId, and paneKey
+    const localCliAgents: CliAgentEntry[] = []
     const localCliBySession = new Map<string, CliAgentEntry>()
     const localCliByTerminal = new Map<string, CliAgentEntry>()
     const localCliByPane = new Map<string, CliAgentEntry>()
     for (const cli of cliAgents) {
       if (cli.isRemote) continue
-      if (cli.sessionId) localCliBySession.set(cli.sessionId, cli)
-      if (cli.terminalId) localCliByTerminal.set(cli.terminalId, cli)
+      localCliAgents.push(cli)
+      const normSess = normalizeSessionId(cli.sessionId)
+      if (normSess) localCliBySession.set(normSess, cli)
+      for (const paneId of extractPaneSessionIds(cli.paneKey)) {
+        if (!localCliBySession.has(paneId)) {
+          localCliBySession.set(paneId, cli)
+        }
+      }
+      const normTerm = normalizeTerminalId(cli.terminalId)
+      if (normTerm) localCliByTerminal.set(normTerm, cli)
       if (cli.paneKey) localCliByPane.set(cli.paneKey, cli)
+    }
+
+    const findMatchingLocalCli = (
+      record: LiveAgentRecord,
+      wsId: string | null,
+      wsPath: string | null,
+      candidateTitles: readonly (string | null | undefined)[]
+    ): CliAgentEntry | undefined => {
+      const tryCandidate = (cli: CliAgentEntry | undefined): CliAgentEntry | undefined =>
+        cli && !consumedCliKeys.has(cli.key) ? cli : undefined
+
+      const normTerm = normalizeTerminalId(record.terminalId)
+      if (normTerm) {
+        const byTerm = tryCandidate(localCliByTerminal.get(normTerm))
+        if (byTerm) return byTerm
+      }
+      if (record.paneKey) {
+        const byPane = tryCandidate(localCliByPane.get(record.paneKey))
+        if (byPane) return byPane
+      }
+      const normSess = normalizeSessionId(record.sessionId)
+      if (normSess) {
+        const bySess = tryCandidate(localCliBySession.get(normSess))
+        if (bySess) return bySess
+      }
+      for (const paneId of extractPaneSessionIds(record.paneKey)) {
+        const byPaneId = tryCandidate(localCliBySession.get(paneId))
+        if (byPaneId) return byPaneId
+      }
+
+      // Fallback when IDs are missing/mismatched: match by normalized workspacePath/wsId + agent + title
+      for (const cli of localCliAgents) {
+        if (consumedCliKeys.has(cli.key)) continue
+        const cliWsId = resolveWorkspaceId(cli.worktreeId, cli.path)
+        if (!workspacesMatch(wsId, wsPath, cliWsId, cli.path)) continue
+        if (!agentsCompatible(record.agent, cli.agent)) continue
+        const cliTitles = cli.alternateTitles?.length
+          ? cli.alternateTitles
+          : [cli.title, cli.taskTitle]
+        const titleMatched = candidateTitles.some((cand) =>
+          cliTitles.some((ct) => titlesMatch(cand, ct))
+        )
+        if (titleMatched) return cli
+      }
+
+      return undefined
     }
 
     // 1. Live agents from Host API (`agents.list` and `agent.status.changed`)
@@ -381,16 +525,31 @@ export default function activate(orca: OrcaWorkerApi): void {
       const wsId = resolveWorkspaceId(record.workspaceId)
       const ws = wsId ? workspaces.get(wsId) : undefined
       const project = ws?.projectId ? projects.get(ws.projectId) : undefined
-      const session = record.sessionId ? sessions.get(record.sessionId) : undefined
 
-      const matchedCli =
-        (record.sessionId ? localCliBySession.get(record.sessionId) : undefined) ??
-        (record.terminalId ? localCliByTerminal.get(record.terminalId) : undefined) ??
-        (record.paneKey ? localCliByPane.get(record.paneKey) : undefined)
-
+      const recordTitles = [record.taskTitle, record.title]
+      const matchedCli = findMatchingLocalCli(record, wsId, ws?.path ?? null, recordTitles)
       if (matchedCli) consumedCliKeys.add(matchedCli.key)
+
+      const mergedTitles = [
+        record.taskTitle,
+        matchedCli?.taskTitle,
+        record.title,
+        matchedCli?.title,
+        ...(matchedCli?.alternateTitles ?? [])
+      ]
+      const session = findMatchingSession(
+        record.sessionId ?? matchedCli?.sessionId,
+        record.paneKey ?? matchedCli?.paneKey,
+        wsId,
+        ws?.path ?? matchedCli?.path ?? null,
+        record.agent ?? matchedCli?.agent ?? null,
+        mergedTitles
+      )
+
       if (wsId) workspacesWithLiveAgents.add(wsId)
-      if (record.sessionId) representedSessionIds.add(record.sessionId)
+      recordRepresentedIds(record.sessionId, record.paneKey)
+      recordRepresentedIds(matchedCli?.sessionId, matchedCli?.paneKey)
+      if (session) recordRepresentedIds(session.sessionId, null)
 
       const termTitle =
         record.terminalId && wsId
@@ -407,6 +566,23 @@ export default function activate(orca: OrcaWorkerApi): void {
         termTitle ||
         (agentName ? `${agentName} 会话` : ws ? `${ws.name} Agent` : '未命名 Agent 会话')
 
+      // When CLI and Host API both have this session, trust whichever timestamp is fresher for state
+      const effectiveState: AgentState =
+        matchedCli && matchedCli.updatedAt > record.updatedAt
+          ? matchedCli.state
+          : record.state
+
+      representedSignatures.push({
+        wsId,
+        path: normalizePathForMatch(ws?.path ?? matchedCli?.path),
+        agent: agentName,
+        titles: Array.from(
+          new Set(
+            [...mergedTitles, session?.title, title].filter((t): t is string => Boolean(t && t.trim()))
+          )
+        )
+      })
+
       const progress = lookupTelemetry(progressByTarget, record.terminalId, wsId, agentName)
       const toolBreakdown = lookupTelemetry(toolBreakdownByTarget, record.terminalId, wsId, agentName)
       const hookLastEvent = lookupTelemetry(lastToolEventByTarget, record.terminalId, wsId, agentName)
@@ -416,7 +592,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         (matchedCli?.toolName
           ? {
               tool: matchedCli.toolName,
-              status: record.state === 'working' ? ('running' as const) : ('completed' as const),
+              status: effectiveState === 'working' ? ('running' as const) : ('completed' as const),
               inputSummary: matchedCli.toolInputSummary ?? '无参数',
               durationMs: null,
               startedAt: matchedCli.updatedAt
@@ -430,7 +606,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         matchedCli?.updatedAt ?? 0,
         record.startedAt ?? 0
       ) || null
-      const { silentMs, stalled } = computeStallInfo(record.state, lastEventAt, now)
+      const { silentMs, stalled } = computeStallInfo(effectiveState, lastEventAt, now)
+
+      const mergedSessionId = record.sessionId ?? matchedCli?.sessionId ?? session?.sessionId ?? null
 
       tasks.push({
         id: record.key,
@@ -446,14 +624,14 @@ export default function activate(orca: OrcaWorkerApi): void {
         hostName: '本机',
         isRemote: false,
         botName: matchedCli?.botName ?? null,
-        terminalId: record.terminalId,
+        terminalId: record.terminalId ?? matchedCli?.terminalId ?? null,
         terminalTitle: termTitle,
         paneKey: record.paneKey ?? matchedCli?.paneKey ?? null,
-        sessionId: record.sessionId ?? matchedCli?.sessionId ?? null,
+        sessionId: mergedSessionId,
         agent: agentName,
         title,
         taskTitle: record.taskTitle ?? matchedCli?.taskTitle ?? null,
-        state: record.state,
+        state: effectiveState,
         outcome: record.outcome ?? matchedCli?.outcome ?? null,
         startedAt: record.startedAt ?? matchedCli?.startedAt ?? null,
         updatedAt: Math.max(record.updatedAt, matchedCli?.updatedAt ?? 0),
@@ -463,13 +641,13 @@ export default function activate(orca: OrcaWorkerApi): void {
         focused: Boolean(wsId && wsId === focusedWorkspaceId),
         unread: Boolean(ws?.unread || matchedCli?.unread),
         canFocus: Boolean(
-          (wsId && canFocusWorkspace) || (record.terminalId && canFocusTerminal)
+          (wsId && canFocusWorkspace) || ((record.terminalId ?? matchedCli?.terminalId) && canFocusTerminal)
         ),
         canResume: Boolean(
           canResumeCap &&
-            record.state === 'idle' &&
+            effectiveState === 'idle' &&
             wsId &&
-            record.sessionId &&
+            mergedSessionId &&
             isResumableAgent(agentName)
         ),
         messageCount: session?.messageCount ?? null,
@@ -491,10 +669,35 @@ export default function activate(orca: OrcaWorkerApi): void {
         : null
       const localWs = resolvedLocalWsId ? workspaces.get(resolvedLocalWsId) : undefined
       const localProject = localWs?.projectId ? projects.get(localWs.projectId) : undefined
-      const session = cli.sessionId ? sessions.get(cli.sessionId) : undefined
+      const cliTitles = cli.alternateTitles?.length
+        ? cli.alternateTitles
+        : [cli.title, cli.taskTitle]
+      const session = !cli.isRemote
+        ? findMatchingSession(
+            cli.sessionId,
+            cli.paneKey,
+            resolvedLocalWsId,
+            cli.path ?? localWs?.path ?? null,
+            cli.agent,
+            cliTitles
+          )
+        : undefined
 
       if (localWs) workspacesWithLiveAgents.add(localWs.id)
-      if (cli.sessionId) representedSessionIds.add(cli.sessionId)
+      if (!cli.isRemote) {
+        recordRepresentedIds(cli.sessionId, cli.paneKey)
+        if (session) recordRepresentedIds(session.sessionId, null)
+        representedSignatures.push({
+          wsId: resolvedLocalWsId,
+          path: normalizePathForMatch(cli.path ?? localWs?.path),
+          agent: cli.agent,
+          titles: Array.from(
+            new Set(
+              [...cliTitles, session?.title].filter((t): t is string => Boolean(t && t.trim()))
+            )
+          )
+        })
+      }
 
       const progress = !cli.isRemote
         ? lookupTelemetry(progressByTarget, cli.terminalId, resolvedLocalWsId, cli.agent)
@@ -649,8 +852,20 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     // 4. Historical sessions from `agent.listSessions` not already represented above
+    const hasRealtimeLocalSource =
+      (orca.host.has('agents.list') && !degradedMap.has('agents.list')) || cliAvailable
+
     const sortedSessions = Array.from(sessions.values())
-      .filter((s) => !representedSessionIds.has(s.sessionId))
+      .filter((s) => {
+        const normId = normalizeSessionId(s.sessionId)
+        if (normId && representedSessionIds.has(normId)) return false
+        const sWsId = resolveWorkspaceId(s.workspaceId)
+        const sWsPath = sWsId ? (workspaces.get(sWsId)?.path ?? null) : null
+        if (matchesRepresentedSignature(sWsId, sWsPath, s.agent, [s.title])) {
+          return false
+        }
+        return true
+      })
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .slice(0, MAX_HISTORY_SESSIONS)
 
@@ -658,8 +873,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       const wsId = resolveWorkspaceId(session.workspaceId)
       const ws = wsId ? workspaces.get(wsId) : undefined
       const project = ws?.projectId ? projects.get(ws.projectId) : undefined
-      const state: AgentState = session.running ? 'working' : 'history'
-      const lastEventAt = session.running ? session.updatedAt : null
+      const isLocalSession = !session.hostId || session.hostId === 'local'
+      // Never promote stale `listSessions` running:true to 'working' when real-time local sources
+      // (`agents.list` or `orca worktree ps`) are active and did not report this session as working.
+      const state: AgentState =
+        session.running && !(isLocalSession && hasRealtimeLocalSource) ? 'working' : 'history'
+      const lastEventAt = state === 'working' ? session.updatedAt : null
       const { silentMs, stalled } = computeStallInfo(state, lastEventAt, now)
 
       tasks.push({
@@ -694,7 +913,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         unread: false,
         canFocus: Boolean(wsId && canFocusWorkspace),
         canResume: Boolean(
-          canResumeCap && !session.running && wsId && isResumableAgent(session.agent)
+          canResumeCap && state !== 'working' && wsId && isResumableAgent(session.agent)
         ),
         messageCount: session.messageCount,
         totalTokens: session.totalTokens,
@@ -1009,7 +1228,8 @@ export default function activate(orca: OrcaWorkerApi): void {
             lastActivityAt: w.status?.lastActivityAt ?? null
           }
           workspaces.set(w.id, summary)
-          if (w.path) pathToWorkspace.set(w.path, w.id)
+          const normPath = normalizePathForMatch(w.path)
+          if (normPath) pathToWorkspace.set(normPath, w.id)
         }
       }
 
@@ -1140,6 +1360,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
       if (orca.host.has('agents.list')) {
         const seenTerminals = new Set<string>()
+        const seenSessions = new Set<string>()
         let fallbackFocusedOnly = !supportsMinor(10) || activeWorkspaces.length === 0
 
         const upsertFromList = (
@@ -1155,19 +1376,25 @@ export default function activate(orca: OrcaWorkerApi): void {
           }[]
         ): void => {
           list.forEach((item, index) => {
+            const normTerm = normalizeTerminalId(item.terminalId)
+            const normSess = normalizeSessionId(item.sessionId)
             const ownedWs = item.terminalId ? terminalToWorkspace.get(item.terminalId) : undefined
             if (ownedWs && wsId && ownedWs !== wsId) {
               return
             }
-            if (item.terminalId) {
-              if (seenTerminals.has(item.terminalId)) return
-              seenTerminals.add(item.terminalId)
+            if (normTerm) {
+              if (seenTerminals.has(normTerm)) return
+              seenTerminals.add(normTerm)
+            }
+            if (normSess) {
+              if (seenSessions.has(normSess)) return
+              seenSessions.add(normSess)
             }
             const resolvedWsId = ownedWs ?? wsId
-            const key = item.terminalId
-              ? `terminal:${item.terminalId}`
-              : item.sessionId
-                ? `session-agent:${item.sessionId}`
+            const key = normTerm
+              ? `terminal:${normTerm}`
+              : normSess
+                ? `session-agent:${normSess}`
                 : `agent:${resolvedWsId ?? 'focused'}:${index}`
 
             const prev = previousLive.get(key)
@@ -1250,12 +1477,27 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       const wsId = resolveWorkspaceId(canonicalWsId)
       const terminalId = payload.terminalId ?? null
-      const key = terminalId ? `terminal:${terminalId}` : `pane:${payload.paneKey}`
+      const normTerm = normalizeTerminalId(terminalId)
+      const normPayloadSess = normalizeSessionId(payload.sessionId)
+      const payloadPaneIds = extractPaneSessionIds(payload.paneKey)
+      const key = normTerm
+        ? `terminal:${normTerm}`
+        : normPayloadSess
+          ? `session-agent:${normPayloadSess}`
+          : `pane:${payload.paneKey}`
 
       let existing = liveAgents.get(key)
-      if (!existing && payload.paneKey) {
+      if (!existing) {
+        const payloadIds = new Set<string>(payloadPaneIds)
+        if (normPayloadSess) payloadIds.add(normPayloadSess)
         for (const [oldKey, record] of liveAgents.entries()) {
-          if (record.paneKey === payload.paneKey) {
+          const recNormSess = normalizeSessionId(record.sessionId)
+          const recPaneIds = extractPaneSessionIds(record.paneKey)
+          const samePane = Boolean(payload.paneKey && record.paneKey === payload.paneKey)
+          const sameSession =
+            (recNormSess !== null && payloadIds.has(recNormSess)) ||
+            recPaneIds.some((id) => payloadIds.has(id))
+          if (samePane || sameSession) {
             existing = record
             if (oldKey !== key) liveAgents.delete(oldKey)
             break
@@ -1340,7 +1582,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         lastActivityAt: Date.now()
       }
       workspaces.set(id, summary)
-      if (payload.path) pathToWorkspace.set(payload.path, id)
+      const normPath = normalizePathForMatch(payload.path)
+      if (normPath) pathToWorkspace.set(normPath, id)
       broadcastSnapshot()
     })
   )

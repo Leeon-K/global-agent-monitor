@@ -260,6 +260,7 @@ test('maps Host API done -> idle and listSessions -> history, and integrates cro
           agent: 'antigravity',
           title: 'H800 并行加载压测',
           taskTitle: 'H800 并行加载压测',
+          alternateTitles: ['H800 并行加载压测'],
           state: 'working',
           outcome: null,
           startedAt: NOW - 240_000,
@@ -603,5 +604,297 @@ test('degrades cleanly when both optional Host APIs and orca CLI are unavailable
   assert.equal(snapshot.capabilities.hasCli, false)
   assert.ok(snapshot.degraded.some((d) => d.feature === 'orca.cli'))
 
+  await worker.deactivate()
+})
+
+test('regression #1: deduplicates same local session across Host API, CLI, and listSessions via normalized IDs and path+agent+title fallback', async () => {
+  setOrcaCliCollectorOverride(
+    emptyCliCollector({
+      agents: [
+        {
+          key: 'cli:local:47cce41b-f94a-42da-9e66-2ab68a81691a',
+          hostId: 'local',
+          hostName: '本机',
+          isRemote: false,
+          worktreeId: 'folder:leeonn',
+          repoName: 'Bots',
+          workspaceName: 'Leeonn',
+          workspaceKind: 'folder',
+          path: '/Users/leeon/.orca/bots/leeonn/',
+          branch: null,
+          botName: 'Leeonn',
+          paneKey:
+            'structured-agent-session-47cce41b-f94a-42da-9e66-2ab68a81691a:e5543ace-8031-4e37-a055-f913360eb104',
+          terminalId: null,
+          sessionId: '47cce41b-f94a-42da-9e66-2ab68a81691a',
+          agent: 'antigravity',
+          title: 'Compare Deepseek Harness And Orca',
+          taskTitle: null,
+          alternateTitles: ['Compare Deepseek Harness And Orca', 'Leeonn'],
+          state: 'working',
+          outcome: null,
+          startedAt: NOW - 30_000,
+          updatedAt: NOW - 2_000,
+          unread: true,
+          lastAsked: '对比 DeepSeek Harness 和 Orca 架构差异',
+          lastSaid: '已完成对比分析',
+          toolName: 'execute',
+          toolInputSummary: 'orca plugin shot .'
+        },
+        {
+          key: 'cli:local:prefixed-uuid-1',
+          hostId: 'local',
+          hostName: '本机',
+          isRemote: false,
+          worktreeId: 'ws-prefixed',
+          repoName: 'Demo',
+          workspaceName: 'main',
+          workspaceKind: 'worktree',
+          path: '/Users/leeon/demo',
+          branch: 'main',
+          botName: null,
+          paneKey: 'pane-prefixed-1',
+          terminalId: null,
+          sessionId: 'a1b2c3d4-1111-2222-3333-444455556666',
+          agent: 'codex',
+          title: '前缀 UUID 会话',
+          taskTitle: null,
+          alternateTitles: ['前缀 UUID 会话'],
+          state: 'working',
+          outcome: null,
+          startedAt: NOW - 20_000,
+          updatedAt: NOW - 1_000,
+          unread: true,
+          lastAsked: '检查去重逻辑',
+          lastSaid: null,
+          toolName: 'Read',
+          toolInputSummary: 'src/worker.ts'
+        }
+      ]
+    })
+  )
+
+  const host = mockHost({
+    results: {
+      'project.list': { projects: [], truncated: false },
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'folder:leeonn',
+            kind: 'folder',
+            name: 'Leeonn',
+            project: 'Bots',
+            projectId: null,
+            path: '/Users/leeon/.orca/bots/leeonn',
+            branch: null,
+            hostId: 'local',
+            status: { state: 'working', unread: false, terminalCount: 0, lastActivityAt: NOW - 5_000 }
+          },
+          {
+            id: 'ws-prefixed',
+            kind: 'worktree',
+            name: 'main',
+            project: 'Demo',
+            projectId: null,
+            path: '/Users/leeon/demo',
+            branch: 'main',
+            hostId: 'local',
+            status: { state: 'working', unread: false, terminalCount: 0, lastActivityAt: NOW - 5_000 }
+          }
+        ],
+        truncated: false
+      },
+      'workspace.readContext': null,
+      'terminal.list': { terminals: [], truncated: false },
+      'agents.list': (params?: { workspaceId?: string }) => {
+        if (params?.workspaceId === 'folder:leeonn') {
+          // Simulates real Host API returning structured session WITHOUT sessionId/terminalId
+          return {
+            agents: [
+              {
+                terminalId: null,
+                title: 'Compare Deepseek Harness And Orca',
+                agent: 'antigravity',
+                state: 'working',
+                stateStartedAt: NOW - 30_000,
+                sessionId: null
+              }
+            ]
+          }
+        }
+        if (params?.workspaceId === 'ws-prefixed') {
+          // Simulates Host API returning `orca_session_id:` prefixed UUID
+          return {
+            agents: [
+              {
+                terminalId: null,
+                title: '前缀 UUID 会话',
+                agent: 'codex',
+                state: 'working',
+                stateStartedAt: NOW - 20_000,
+                sessionId: 'orca_session_id:A1B2C3D4-1111-2222-3333-444455556666'
+              }
+            ]
+          }
+        }
+        return { agents: [] }
+      },
+      'agent.listSessions': {
+        sessions: [
+          {
+            // Inner pane UUID from Antigravity conversation
+            sessionId: 'e5543ace-8031-4e37-a055-f913360eb104',
+            agent: 'antigravity',
+            title: 'Compare Deepseek Harness And Orca',
+            workspaceId: 'folder:leeonn',
+            hostId: 'local',
+            branch: null,
+            createdAt: NOW - 60_000,
+            updatedAt: NOW - 2_000,
+            messageCount: 15,
+            totalTokens: 18_500,
+            running: true
+          }
+        ],
+        truncated: false
+      },
+      'automation.list': { automations: [], truncated: false },
+      'statusBar.update': { ok: true }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  const snapshot = await worker.request('monitor.getSnapshot', { forceRefresh: true })
+
+  // Exactly 1 card for Compare Deepseek Harness And Orca (NOT 2 or 3!) with fused CLI + session fields
+  const leeonnCards = snapshot.tasks.filter((t) => t.title === 'Compare Deepseek Harness And Orca')
+  assert.equal(leeonnCards.length, 1)
+  assert.equal(leeonnCards[0].unread, true)
+  assert.equal(leeonnCards[0].lastAsked, '对比 DeepSeek Harness 和 Orca 架构差异')
+  assert.equal(leeonnCards[0].latestTool?.tool, 'execute')
+  assert.equal(leeonnCards[0].messageCount, 15)
+  assert.equal(leeonnCards[0].totalTokens, 18_500)
+
+  // Exactly 1 card for prefixed UUID session
+  const prefixedCards = snapshot.tasks.filter((t) => t.title === '前缀 UUID 会话')
+  assert.equal(prefixedCards.length, 1)
+  assert.equal(prefixedCards[0].unread, true)
+  assert.equal(prefixedCards[0].lastAsked, '检查去重逻辑')
+
+  assert.equal(snapshot.tasks.length, 2)
+  await worker.deactivate()
+})
+
+test('regression #2: downgrades stale listSessions running:true when realtime sources do not report working, and respects fresher CLI idle state', async () => {
+  setOrcaCliCollectorOverride(
+    emptyCliCollector({
+      agents: [
+        {
+          key: 'cli:local:sess-fresher-idle',
+          hostId: 'local',
+          hostName: '本机',
+          isRemote: false,
+          worktreeId: 'ws-monitor',
+          repoName: 'global-agent-monitor',
+          workspaceName: 'main',
+          workspaceKind: 'worktree',
+          path: '/Users/leeon/Desktop/coding/global-agent-monitor',
+          branch: 'main',
+          botName: null,
+          paneKey: 'pane-fresher-idle',
+          terminalId: null,
+          sessionId: 'sess-fresher-idle',
+          agent: 'antigravity',
+          title: '已完成但 Host 尚未刷新状态的会话',
+          taskTitle: null,
+          alternateTitles: ['已完成但 Host 尚未刷新状态的会话'],
+          state: 'idle',
+          outcome: 'success',
+          startedAt: NOW - 600_000,
+          updatedAt: NOW - 1_000, // Fresher than Host API stateStartedAt
+          unread: false,
+          lastAsked: '请执行校验',
+          lastSaid: '全部校验已通过',
+          toolName: null,
+          toolInputSummary: null
+        }
+      ]
+    })
+  )
+
+  const host = mockHost({
+    results: {
+      'project.list': { projects: [], truncated: false },
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'ws-monitor',
+            kind: 'worktree',
+            name: 'main',
+            project: 'global-agent-monitor',
+            projectId: null,
+            path: '/Users/leeon/Desktop/coding/global-agent-monitor',
+            branch: 'main',
+            hostId: 'local',
+            status: { state: 'inactive', unread: false, terminalCount: 0, lastActivityAt: NOW - 780_000 }
+          }
+        ],
+        truncated: false
+      },
+      'workspace.readContext': null,
+      'terminal.list': { terminals: [], truncated: false },
+      'agents.list': {
+        agents: [
+          {
+            terminalId: null,
+            title: '已完成但 Host 尚未刷新状态的会话',
+            agent: 'antigravity',
+            state: 'working',
+            stateStartedAt: NOW - 120_000, // Stale compared to CLI updatedAt (NOW - 1_000)
+            sessionId: 'sess-fresher-idle'
+          }
+        ]
+      },
+      'agent.listSessions': {
+        sessions: [
+          {
+            sessionId: 'sess-stale-worker-v02',
+            agent: 'antigravity',
+            title: '升级 global-agent-monitor 插件至 v0.2（进度条+跨主机+Bot任务卡）',
+            workspaceId: 'ws-monitor',
+            hostId: 'local',
+            branch: 'main',
+            createdAt: NOW - 900_000,
+            updatedAt: NOW - 780_000, // 13 minutes ago!
+            messageCount: 22,
+            totalTokens: 45_000,
+            running: true // Stale flag in session history file!
+          }
+        ],
+        truncated: false
+      },
+      'automation.list': { automations: [], truncated: false },
+      'statusBar.update': { ok: true }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  const snapshot = await worker.request('monitor.getSnapshot', { forceRefresh: true })
+
+  // Stale listSessions running:true MUST be downgraded to history (NOT working / NOT stalled!)
+  const staleWorker = snapshot.tasks.find((t) => t.sessionId === 'sess-stale-worker-v02')
+  assert.ok(staleWorker)
+  assert.equal(staleWorker.state, 'history')
+  assert.equal(staleWorker.stalled, false)
+  assert.equal(staleWorker.canResume, true)
+
+  // Merged card with fresher CLI idle state MUST show idle (NOT working!)
+  const fresherIdle = snapshot.tasks.find((t) => t.sessionId === 'sess-fresher-idle')
+  assert.ok(fresherIdle)
+  assert.equal(fresherIdle.state, 'idle')
+  assert.equal(fresherIdle.stalled, false)
+
+  // Zero false-positive working agents!
+  assert.equal(snapshot.counts.working, 0)
   await worker.deactivate()
 })

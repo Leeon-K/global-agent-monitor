@@ -79,6 +79,97 @@ export function normalizeBranchName(raw: string | null | undefined): string | nu
   return cleaned.length > 0 ? cleaned : null
 }
 
+/**
+ * Normalize session IDs across Host API (`agents.list`, `agent.listSessions`) and CLI (`orca worktree ps`):
+ * strips prefixes like `orca_session_id:`, `structured-agent-session-`, `session:` and lowercases.
+ */
+export function normalizeSessionId(raw: string | null | undefined): string | null {
+  if (!raw) return null
+  let cleaned = raw.trim()
+  if (!cleaned) return null
+  cleaned = cleaned
+    .replace(/^orca_session_id:/i, '')
+    .replace(/^session:/i, '')
+    .replace(/^structured-agent-session-/i, '')
+    .trim()
+  return cleaned.length > 0 ? cleaned.toLowerCase() : null
+}
+
+/**
+ * Extract all normalized session UUIDs/tokens embedded in a structured `paneKey`, e.g.
+ * `structured-agent-session-<orcaSessionId>:<nativeConversationId>` -> `[orcaSessionId, nativeConversationId]`.
+ */
+export function extractPaneSessionIds(paneKey: string | null | undefined): string[] {
+  if (!paneKey) return []
+  const trimmed = paneKey.trim()
+  if (!trimmed) return []
+  const ids = new Set<string>()
+  const withoutPrefix = trimmed.replace(/^structured-agent-session-/i, '')
+  for (const segment of withoutPrefix.split(':')) {
+    const norm = normalizeSessionId(segment)
+    if (norm && norm.length >= 8 && !norm.startsWith('tab-') && !norm.startsWith('pane-')) {
+      ids.add(norm)
+    }
+  }
+  return Array.from(ids)
+}
+
+export function normalizeTerminalId(raw: string | null | undefined): string | null {
+  if (!raw) return null
+  const cleaned = raw.trim().replace(/^terminal:/i, '').trim()
+  return cleaned.length > 0 ? cleaned : null
+}
+
+export function normalizePathForMatch(raw: string | null | undefined): string | null {
+  if (!raw) return null
+  const cleaned = raw.trim().replace(/[\\/]+$/, '')
+  return cleaned.length > 0 ? cleaned : null
+}
+
+export function normalizeTitleForMatch(raw: string | null | undefined): string | null {
+  if (!raw) return null
+  const cleaned = raw
+    .replace(/\s+/g, ' ')
+    .replace(/[…]+$/, '')
+    .replace(/\.{3}$/, '')
+    .trim()
+    .toLowerCase()
+  return cleaned.length > 0 ? cleaned : null
+}
+
+/**
+ * Match two normalized titles allowing either exact equality or truncated-prefix match
+ * (e.g. `Compare Deepseek Harness…` vs `Compare Deepseek Harness And Orca`).
+ */
+export function titlesMatch(a: string | null | undefined, b: string | null | undefined): boolean {
+  const na = normalizeTitleForMatch(a)
+  const nb = normalizeTitleForMatch(b)
+  if (!na || !nb) return false
+  if (na === nb) return true
+  const shorter = na.length <= nb.length ? na : nb
+  const longer = na.length <= nb.length ? nb : na
+  return shorter.length >= 6 && longer.startsWith(shorter)
+}
+
+/**
+ * Deduplicate non-empty subtitle segments (case-insensitively) before joining with ` · `.
+ * Prevents duplicates such as `global-agent-monitor · main · main`.
+ */
+export function joinUniqueMetaParts(parts: readonly (string | null | undefined)[]): string {
+  const seen = new Set<string>()
+  const unique: string[] = []
+  for (const raw of parts) {
+    if (!raw) continue
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    const key = trimmed.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    unique.push(trimmed)
+  }
+  return unique.join(' · ')
+}
+
 const SENSITIVE_KEY_PATTERN =
   /(token|secret|password|passwd|pwd|api[_-]?key|access[_-]?key|private[_-]?key|authorization|auth|cookie|credential|session[_-]?key|bearer)/i
 

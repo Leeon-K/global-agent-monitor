@@ -40,7 +40,7 @@ import type {
   StepStatus,
   ToolActivityItem
 } from './protocol'
-import { formatDurationMs, formatTokens } from './utils'
+import { formatDurationMs, formatTokens, joinUniqueMetaParts } from './utils'
 
 export type MonitorTab = 'monitoring' | 'tasks' | 'agents' | 'tools' | 'history'
 
@@ -316,6 +316,7 @@ function BotItemCard(props: { item: BotItem }) {
   if (item.chatTitle) {
     metaParts.push(`对话：${item.chatTitle}`)
   }
+  const metaText = joinUniqueMetaParts(metaParts)
 
   return (
     <Box
@@ -357,9 +358,9 @@ function BotItemCard(props: { item: BotItem }) {
         </Text>
       ) : null}
 
-      {metaParts.length > 0 ? (
+      {metaText ? (
         <Text muted size="xs" truncate>
-          {metaParts.join(' · ')}
+          {metaText}
         </Text>
       ) : null}
     </Box>
@@ -371,13 +372,12 @@ function AgentTaskCard(props: { task: AgentTaskItem; busyId: string | null }) {
   const attention = isAttentionState(task.state)
   const isBusy = busyId === task.id
 
-  const metaParts: string[] = []
-  if (task.projectName) metaParts.push(task.projectName)
-  if (task.workspaceName && task.workspaceName !== task.projectName) {
-    metaParts.push(task.workspaceName)
-  }
-  if (task.branch) metaParts.push(task.branch)
-  if (task.pathShort) metaParts.push(task.pathShort)
+  const metaText = joinUniqueMetaParts([
+    task.projectName,
+    task.workspaceName,
+    task.branch,
+    task.pathShort
+  ])
 
   const tokenText = formatTokens(task.totalTokens)
   const extraMeta: string[] = []
@@ -427,9 +427,9 @@ function AgentTaskCard(props: { task: AgentTaskItem; busyId: string | null }) {
         {task.title}
       </Text>
 
-      {metaParts.length > 0 ? (
+      {metaText ? (
         <Text muted size="xs" truncate>
-          {metaParts.join(' · ')}
+          {metaText}
         </Text>
       ) : null}
 
@@ -818,9 +818,7 @@ function ToolActivityList(props: {
       ) : (
         <Stack gap="xs">
           {filtered.map((item) => {
-            const contextParts: string[] = []
-            if (item.projectName) contextParts.push(item.projectName)
-            if (item.workspaceName) contextParts.push(item.workspaceName)
+            const contextText = joinUniqueMetaParts([item.projectName, item.workspaceName])
             const canJump = Boolean(item.terminalId || item.workspaceId)
 
             return (
@@ -848,9 +846,9 @@ function ToolActivityList(props: {
                   </Row>
                 </Row>
 
-                {contextParts.length > 0 ? (
+                {contextText ? (
                   <Text muted size="xs" truncate>
-                    {contextParts.join(' · ')}
+                    {contextText}
                   </Text>
                 ) : null}
 
@@ -934,10 +932,12 @@ function AutomationList(props: {
   return (
     <Stack gap="xs">
       {filtered.map((item) => {
-        const targetParts: string[] = []
-        if (item.projectName) targetParts.push(item.projectName)
-        if (item.workspaceName) targetParts.push(item.workspaceName)
-        targetParts.push(item.workspaceMode === 'new-per-run' ? '每次新建工作区' : '复用工作区')
+        const targetText = joinUniqueMetaParts([
+          item.projectName,
+          item.workspaceName,
+          item.workspaceMode === 'new-per-run' ? '每次新建工作区' : '复用工作区',
+          item.timezone
+        ])
 
         return (
           <Box key={item.id} padding="sm" radius="md" border background="card" gap="xs">
@@ -956,7 +956,7 @@ function AutomationList(props: {
             </Text>
 
             <Text muted size="xs" truncate>
-              {targetParts.join(' · ')} · {item.timezone}
+              {targetText}
             </Text>
 
             {item.promptPreview ? (

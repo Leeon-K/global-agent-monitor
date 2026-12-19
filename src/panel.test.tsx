@@ -1,6 +1,7 @@
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
 import * as panel from './panel'
 import type { MonitorSnapshot } from './protocol'
+import { joinUniqueMetaParts } from './utils'
 
 const NOW = 1_760_000_000_000
 
@@ -580,6 +581,43 @@ test('renders empty state and CLI degradation notice cleanly, and reacts to push
   await view.post('monitor.snapshot', sampleFullStackSnapshot())
   assert.ok(view.find({ text: '重构任务总览组件' }))
   assert.equal(view.find({ type: 'EmptyState', label: '当前无运行中或待处理任务' }), null)
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('regression #3: deduplicates identical workspaceName and branch in card subtitle', async () => {
+  assert.equal(
+    joinUniqueMetaParts(['global-agent-monitor', 'main', 'main', '~/Desktop/coding/global-agent-monitor']),
+    'global-agent-monitor · main · ~/Desktop/coding/global-agent-monitor'
+  )
+
+  const base = sampleFullStackSnapshot()
+  const snapshot: MonitorSnapshot = {
+    ...base,
+    tasks: [
+      {
+        ...base.tasks[1],
+        id: 'terminal:t-dedup-branch',
+        projectName: 'global-agent-monitor',
+        workspaceName: 'main',
+        branch: 'main',
+        pathShort: '~/Desktop/coding/global-agent-monitor',
+        title: '验证副标题分支名去重'
+      }
+    ]
+  }
+
+  const host = mockHost({
+    requests: {
+      'monitor.getSnapshot': () => snapshot
+    }
+  })
+
+  view = await mount(panel, { host })
+  assert.ok(view.find({ text: 'global-agent-monitor · main · ~/Desktop/coding/global-agent-monitor' }))
+  assert.equal(view.find({ text: /main · main/ }), null)
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])

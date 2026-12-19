@@ -60,6 +60,7 @@ export interface CliAgentEntry {
   agent: string | null
   title: string
   taskTitle: string | null
+  alternateTitles: string[]
   state: AgentState
   outcome: AgentOutcome | null
   startedAt: number | null
@@ -387,6 +388,14 @@ function parseWorktreePsResult(
       const keyPart = orcaSessionId ?? terminalId ?? paneKey ?? `${worktreeId ?? workspaceName}:${index}`
       const key = `cli:${hostInfo.id}:${keyPart}`
 
+      const alternateTitles = Array.from(
+        new Set(
+          [taskTitle, displayName, activityTitle, conversationName, title].filter(
+            (t): t is string => Boolean(t && t.trim())
+          )
+        )
+      )
+
       entries.push({
         key,
         hostId: hostInfo.id,
@@ -405,6 +414,7 @@ function parseWorktreePsResult(
         agent: agentType,
         title,
         taskTitle,
+        alternateTitles,
         state,
         outcome,
         startedAt,
