@@ -3,9 +3,9 @@
   "id": "global-agent-monitor",
   "name": "全局 Agent 总览",
   "version": "0.1.0",
-  "description": "A sidebar panel and the worker that answers it.",
+  "description": "在右侧边栏实时总览全机多项目、Worktree、Agent 任务状态、工具调用动态与自动化任务，并支持一键跳转与会话恢复。",
   "engines": {
-    "orca": ">=1.4.246"
+    "orca": ">=1.4.259"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -15,15 +15,69 @@
       {
         "id": "global-agent-monitor",
         "title": "全局 Agent 总览",
-        "icon": "blocks",
+        "icon": "activity",
         "entry": "src/panel.tsx",
         "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "global-agent-monitor.open",
+        "title": "全局 Agent 总览：查看状态并切换右侧栏",
+        "when": "global"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "monitor-summary",
+        "text": "Agent 总览",
+        "icon": "activity",
+        "tone": "neutral",
+        "tooltip": "全局任务与 Agent 实时总览（点击切换右侧边栏）",
+        "command": "global-agent-monitor.open"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.created"
+      },
+      {
+        "on": "workspace.removed"
+      },
+      {
+        "on": "workspace.changed"
+      }
+    ],
+    "hooks": [
+      {
+        "event": "agent.tool.before"
+      },
+      {
+        "event": "agent.tool.after"
       }
     ]
   },
   "capabilities": [
     {
-      "kind": "storage:own"
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "automation:read"
+    },
+    {
+      "kind": "history:read"
     }
   ]
 }
