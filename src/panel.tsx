@@ -38,6 +38,8 @@ import type {
   BotItemLinkSummary,
   BotItemProgress,
   BotItemStatus,
+  HostProject,
+  HostStatus,
   LinkedAgentInfo,
   MonitorCounts,
   MonitorSnapshot,
@@ -46,7 +48,7 @@ import type {
   TaskDetailPayload,
   ToolActivityItem
 } from './protocol'
-import { formatDurationMs, formatTokens, joinUniqueMetaParts } from './utils'
+import { formatDurationMs, formatTokens, joinUniqueMetaParts, shortenPath } from './utils'
 
 export type MonitorTab = 'monitoring' | 'tasks' | 'agents' | 'tools' | 'history'
 
@@ -1685,33 +1687,501 @@ function renderAgentCollection(
   )
 }
 
+const PROJECT_CONVERSATION_COLLAPSE_THRESHOLD = 8
+const PROJECT_CONVERSATION_INITIAL_VISIBLE = 6
+
+interface HostProjectBucket {
+  key: string
+  repoId: string | null
+  name: string
+  path: string
+  kind: 'git' | 'folder' | null
+  tasks: AgentTaskItem[]
+  matchesQueryDirectly: boolean
+}
+
+interface HostProjectGroup {
+  host: HostStatus
+  projects: HostProjectBucket[]
+  conversationCount: number
+  unreadCount: number
+  workingCount: number
+  latestActivityAt: number
+  hasProjectsOrAgents: boolean
+}
+
+function resolveSnapshotHostProjects(snapshot: MonitorSnapshot | null): HostProject[] {
+  if (!snapshot) return []
+  if (snapshot.hostProjects !== undefined) {
+    return snapshot.hostProjects
+  }
+  const hostNameById = new Map<string, string>()
+  for (const h of snapshot.hosts) {
+    hostNameById.set(h.id, h.name)
+  }
+  return snapshot.projects
+    .filter((p) => !p.hidden)
+    .map((p) => {
+      const hostId = p.hostId || 'local'
+      const isRemote = p.isRemote ?? hostId !== 'local'
+      const hostLabel = p.hostName ?? (isRemote ? (hostNameById.get(hostId) ?? hostId) : '本机')
+      return {
+        id: p.id,
+        repoId: p.id,
+        displayName: p.name,
+        path: p.path,
+        kind: p.kind,
+        hostId,
+        hostLabel,
+        isRemote
+      }
+    })
+}
+
+function compareHostConversations(a: AgentTaskItem, b: AgentTaskItem): number {
+  if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt
+  const rank = (t: AgentTaskItem): number => {
+    if (t.state === 'blocked') return 0
+    if (t.state === 'waiting') return 1
+    if (t.state === 'working') return 2
+    if (t.unread) return 3
+    return 4
+  }
+  const diff = rank(a) - rank(b)
+  if (diff !== 0) return diff
+  return a.title.localeCompare(b.title)
+}
+
+function buildHostProjectGroups(params: {
+  hosts: HostStatus[]
+  hostProjects: HostProject[]
+  recentAgents: AgentTaskItem[]
+  hostFilter: string
+  projectFilter: string
+  query: string
+}): {
+  activeHostGroups: HostProjectGroup[]
+  emptyOnlineHosts: HostStatus[]
+} {
+  const { hosts, hostProjects, recentAgents, hostFilter, projectFilter, query } = params
+  const onlineHostMap = new Map<string, HostStatus>()
+  const offlineHostIds = new Set<string>()
+  const offlineHostNames = new Set<string>()
+
+  for (const h of hosts) {
+    if (!h.reachable) {
+      offlineHostIds.add(h.id)
+      offlineHostNames.add(h.name)
+      continue
+    }
+    if (hostFilter !== '__all__' && h.name !== hostFilter) continue
+    onlineHostMap.set(h.id, h)
+  }
+
+  for (const hp of hostProjects) {
+    if (offlineHostIds.has(hp.hostId) || offlineHostNames.has(hp.hostLabel)) continue
+    if (hostFilter !== '__all__' && hp.hostLabel !== hostFilter) continue
+    if (!onlineHostMap.has(hp.hostId)) {
+      onlineHostMap.set(hp.hostId, {
+        id: hp.hostId,
+        name: hp.hostLabel,
+        isLocal: !hp.isRemote,
+        reachable: true,
+        error: null,
+        agentCount: 0,
+        workingCount: 0,
+        projectCount: 0
+      })
+    }
+  }
+
+  for (const t of recentAgents) {
+    if (offlineHostIds.has(t.hostId) || offlineHostNames.has(t.hostName)) continue
+    if (hostFilter !== '__all__' && t.hostName !== hostFilter) continue
+    if (!onlineHostMap.has(t.hostId)) {
+      onlineHostMap.set(t.hostId, {
+        id: t.hostId,
+        name: t.hostName,
+        isLocal: !t.isRemote,
+        reachable: true,
+        error: null,
+        agentCount: 0,
+        workingCount: 0,
+        projectCount: 0
+      })
+    }
+  }
+
+  const activeHostGroups: HostProjectGroup[] = []
+  const emptyOnlineHosts: HostStatus[] = []
+
+  for (const host of onlineHostMap.values()) {
+    const projectsForHost = hostProjects.filter((hp) => {
+      if (hp.hostId !== host.id && hp.hostLabel !== host.name) return false
+      if (projectFilter !== '__all__' && hp.displayName !== projectFilter) return false
+      return true
+    })
+
+    const agentsForHost = recentAgents.filter(
+      (t) => t.hostId === host.id || t.hostName === host.name
+    )
+
+    const buckets: HostProjectBucket[] = []
+    for (const hp of projectsForHost) {
+      const lowerName = hp.displayName.trim().toLowerCase()
+      if (buckets.some((b) => (b.repoId && b.repoId === hp.repoId) || b.name.toLowerCase() === lowerName)) {
+        continue
+      }
+      buckets.push({
+        key: hp.id,
+        repoId: hp.repoId,
+        name: hp.displayName,
+        path: hp.path,
+        kind: hp.kind,
+        tasks: [],
+        matchesQueryDirectly: !query || matchesSearch([hp.displayName, hp.path, hp.hostLabel], query)
+      })
+    }
+
+    for (const task of agentsForHost) {
+      const taskProjLower = (task.projectName || '未分组项目').trim().toLowerCase()
+      let bucket = buckets.find(
+        (b) =>
+          (task.projectId && (b.repoId === task.projectId || b.key === task.projectId)) ||
+          b.name.trim().toLowerCase() === taskProjLower
+      )
+      if (!bucket) {
+        const projName = task.projectName || '未分组项目'
+        bucket = {
+          key: `ad-hoc:${host.id}:${projName}`,
+          repoId: task.projectId,
+          name: projName,
+          path: task.pathShort ?? '',
+          kind: null,
+          tasks: [],
+          matchesQueryDirectly: true
+        }
+        buckets.push(bucket)
+      }
+      bucket.tasks.push(task)
+    }
+
+    const visibleBuckets = buckets
+      .filter((b) => b.tasks.length > 0 || (!query && b.matchesQueryDirectly) || (Boolean(query) && b.matchesQueryDirectly))
+      .map((b) => ({
+        ...b,
+        tasks: b.tasks.slice().sort(compareHostConversations)
+      }))
+      .sort((a, b) => {
+        const aHas = a.tasks.length > 0
+        const bHas = b.tasks.length > 0
+        if (aHas !== bHas) return aHas ? -1 : 1
+        if (aHas && bHas) {
+          const latestDiff = b.tasks[0].updatedAt - a.tasks[0].updatedAt
+          if (latestDiff !== 0) return latestDiff
+        }
+        return a.name.localeCompare(b.name)
+      })
+
+    let conversationCount = 0
+    let unreadCount = 0
+    let workingCount = 0
+    let latestActivityAt = 0
+    for (const b of visibleBuckets) {
+      conversationCount += b.tasks.length
+      for (const t of b.tasks) {
+        if (t.unread) unreadCount += 1
+        if (t.state === 'working') workingCount += 1
+        if (t.updatedAt > latestActivityAt) latestActivityAt = t.updatedAt
+      }
+    }
+
+    const hasProjectsOrAgents = visibleBuckets.length > 0 || conversationCount > 0
+    if (hasProjectsOrAgents) {
+      activeHostGroups.push({
+        host,
+        projects: visibleBuckets,
+        conversationCount,
+        unreadCount,
+        workingCount,
+        latestActivityAt,
+        hasProjectsOrAgents
+      })
+    } else {
+      emptyOnlineHosts.push(host)
+    }
+  }
+
+  activeHostGroups.sort((a, b) => {
+    // Remote devboxes first so they are never buried beneath local Bots history
+    if (a.host.isLocal !== b.host.isLocal) return a.host.isLocal ? 1 : -1
+    if (a.latestActivityAt !== b.latestActivityAt) return b.latestActivityAt - a.latestActivityAt
+    if (a.projects.length !== b.projects.length) return b.projects.length - a.projects.length
+    return a.host.name.localeCompare(b.host.name)
+  })
+
+  emptyOnlineHosts.sort((a, b) => {
+    if (a.isLocal !== b.isLocal) return a.isLocal ? 1 : -1
+    return a.name.localeCompare(b.name)
+  })
+
+  return { activeHostGroups, emptyOnlineHosts }
+}
+
+function HostConversationRow(props: {
+  hostId: string
+  task: AgentTaskItem
+  busyId: string | null
+}) {
+  const { hostId, task, busyId } = props
+  const isBusy = busyId === task.id
+  const hasChatHandle = Boolean(task.terminalHandle || task.terminalId || task.sessionId)
+  const wtMeta = joinUniqueMetaParts([task.workspaceName, task.branch])
+  const summaryLine = task.lastSaid
+    ? `最新回复：${task.lastSaid}`
+    : task.lastAsked
+      ? `最近提问：${task.lastAsked}`
+      : null
+  const jumpLabel = task.isRemote || hasChatHandle ? '跳转对话' : '打开工作区'
+
+  return (
+    <Stack key={`mon-conv:${hostId}:${task.id}`} gap="xs">
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Row gap="xs" align="center" wrap>
+          <Badge tone={agentStateTone(task.state)}>{agentStateLabel(task.state)}</Badge>
+          {task.unread ? <Badge tone="warning">未读</Badge> : null}
+          {task.agent ? <Badge tone="neutral">{task.agent}</Badge> : null}
+          {task.botName && task.botName !== task.workspaceName ? (
+            <Badge tone="neutral">Bot:{task.botName}</Badge>
+          ) : null}
+        </Row>
+        <RelativeTime at={task.updatedAt} format="short" muted />
+      </Row>
+
+      <Text size="sm" weight="semibold" truncate>
+        {task.title}
+      </Text>
+
+      {wtMeta ? (
+        <Text muted size="xs" truncate>
+          {`Worktree：${wtMeta}`}
+        </Text>
+      ) : null}
+
+      {summaryLine ? (
+        <Text muted size="xs" truncate>
+          {summaryLine}
+        </Text>
+      ) : null}
+
+      <Row gap="xs" align="center" wrap>
+        <Button
+          key={`mon-conv-focus:${hostId}:${task.id}`}
+          size="xs"
+          variant="outline"
+          tone={isAttentionState(task.state) ? 'warning' : hasChatHandle ? 'accent' : 'neutral'}
+          icon={task.isRemote ? 'cloud' : task.terminalId ? 'terminal' : 'open-external'}
+          disabled={!task.canFocus || isBusy}
+          tooltip={
+            task.isRemote
+              ? `跳转到远端主机「${task.hostName}」的对话「${task.title}」`
+              : `跳转到「${task.title}」对应对话`
+          }
+          onPress={() => void focusTask(task)}
+        >
+          {jumpLabel}
+        </Button>
+      </Row>
+    </Stack>
+  )
+}
+
+function HostProjectsSection(props: {
+  activeHostGroups: HostProjectGroup[]
+  emptyOnlineHosts: HostStatus[]
+  busyId: string | null
+  showEmptyOnlineHostsLine: boolean
+}) {
+  const { activeHostGroups, emptyOnlineHosts, busyId, showEmptyOnlineHostsLine } = props
+  if (activeHostGroups.length === 0 && (!showEmptyOnlineHostsLine || emptyOnlineHosts.length === 0)) {
+    return null
+  }
+
+  const totalProjects = activeHostGroups.reduce((sum, g) => sum + g.projects.length, 0)
+  const totalConversations = activeHostGroups.reduce((sum, g) => sum + g.conversationCount, 0)
+
+  return (
+    <Stack gap="xs">
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Text weight="semibold" size="sm">
+          各主机项目与最近对话
+        </Text>
+        <Badge tone="neutral">{`${totalProjects} 项目 · ${totalConversations} 对话`}</Badge>
+      </Row>
+
+      {activeHostGroups.map((group) => {
+        const statsParts = [
+          `${group.projects.length} 项目`,
+          `${group.conversationCount} 对话`
+        ]
+        if (group.workingCount > 0) statsParts.push(`${group.workingCount} 运行中`)
+        if (group.unreadCount > 0) statsParts.push(`${group.unreadCount} 未读`)
+        const hostTitle = group.host.isLocal ? group.host.name : `${group.host.name}（远端）`
+
+        return (
+          <Collapsible
+            key={`mon-host:${group.host.id}`}
+            title={hostTitle}
+            description={statsParts.join(' · ')}
+            defaultOpen={group.hasProjectsOrAgents}
+          >
+            <Stack gap="xs">
+              {group.projects.map((proj) => {
+                const displayPath = proj.path ? (shortenPath(proj.path) ?? proj.path) : null
+                const shouldCollapse = proj.tasks.length > PROJECT_CONVERSATION_COLLAPSE_THRESHOLD
+                const visibleTasks = shouldCollapse
+                  ? proj.tasks.slice(0, PROJECT_CONVERSATION_INITIAL_VISIBLE)
+                  : proj.tasks
+                const overflowTasks = shouldCollapse
+                  ? proj.tasks.slice(PROJECT_CONVERSATION_INITIAL_VISIBLE)
+                  : []
+
+                return (
+                  <Box
+                    key={`mon-host-proj:${group.host.id}:${proj.key}`}
+                    padding="sm"
+                    radius="md"
+                    border
+                    background="card"
+                    gap="xs"
+                  >
+                    <Row justify="between" align="center" gap="xs" wrap>
+                      <Text weight="semibold" size="sm" truncate>
+                        {proj.name}
+                      </Text>
+                      <Badge tone={proj.tasks.length > 0 ? 'accent' : 'neutral'}>
+                        {proj.tasks.length > 0 ? `${proj.tasks.length} 对话` : '暂无对话'}
+                      </Badge>
+                    </Row>
+
+                    {displayPath ? (
+                      <Text muted size="xs" truncate>
+                        {proj.tasks.length > 0 ? displayPath : `${displayPath} · 暂无对话`}
+                      </Text>
+                    ) : proj.tasks.length === 0 ? (
+                      <Text muted size="xs">
+                        已纳入监控 · 暂无对话
+                      </Text>
+                    ) : null}
+
+                    {visibleTasks.length > 0 ? (
+                      <Stack gap="xs">
+                        {visibleTasks.map((task) => (
+                          <Stack key={`mon-conv-wrap:${group.host.id}:${task.id}`} gap="xs">
+                            <Separator />
+                            <HostConversationRow
+                              hostId={group.host.id}
+                              task={task}
+                              busyId={busyId}
+                            />
+                          </Stack>
+                        ))}
+
+                        {overflowTasks.length > 0 ? (
+                          <Collapsible
+                            key={`mon-conv-more:${group.host.id}:${proj.key}`}
+                            title={`展开其余 ${overflowTasks.length} 条`}
+                          >
+                            <Stack gap="xs">
+                              {overflowTasks.map((task) => (
+                                <Stack key={`mon-conv-wrap-more:${group.host.id}:${task.id}`} gap="xs">
+                                  <Separator />
+                                  <HostConversationRow
+                                    hostId={group.host.id}
+                                    task={task}
+                                    busyId={busyId}
+                                  />
+                                </Stack>
+                              ))}
+                            </Stack>
+                          </Collapsible>
+                        ) : null}
+                      </Stack>
+                    ) : null}
+                  </Box>
+                )
+              })}
+            </Stack>
+          </Collapsible>
+        )
+      })}
+
+      {showEmptyOnlineHostsLine && emptyOnlineHosts.length > 0 ? (
+        <Box padding="xs" radius="sm" border background="muted" gap="none">
+          <Text muted size="xs">
+            {`在线空主机：${emptyOnlineHosts.map((h) => h.name).join('、')}（0 项目 · 0 对话）`}
+          </Text>
+        </Box>
+      ) : null}
+    </Stack>
+  )
+}
+
 function MonitoringDashboard(props: {
+  hosts: HostStatus[]
+  hostProjects: HostProject[]
   attentionAgents: AgentTaskItem[]
   needsYouItems: BotItem[]
   workingAgents: AgentTaskItem[]
   activeBotItems: BotItem[]
-  unreadIdleAgents: AgentTaskItem[]
+  allRecentAgents: AgentTaskItem[]
+  hostFilter: string
+  projectFilter: string
+  query: string
   busyId: string | null
   hasFilter: boolean
 }) {
   const {
+    hosts,
+    hostProjects,
     attentionAgents,
     needsYouItems,
     workingAgents,
     activeBotItems,
-    unreadIdleAgents,
+    allRecentAgents,
+    hostFilter,
+    projectFilter,
+    query,
     busyId,
     hasFilter
   } = props
+
+  const { activeHostGroups, emptyOnlineHosts } = buildHostProjectGroups({
+    hosts,
+    hostProjects,
+    recentAgents: allRecentAgents,
+    hostFilter,
+    projectFilter,
+    query
+  })
 
   const hasNeedsYou = attentionAgents.length > 0 || needsYouItems.length > 0
   const hasAnyContent =
     hasNeedsYou ||
     workingAgents.length > 0 ||
     activeBotItems.length > 0 ||
-    unreadIdleAgents.length > 0
+    activeHostGroups.length > 0
 
   if (!hasAnyContent) {
+    if (hostFilter !== '__all__' && !query && projectFilter === '__all__' && emptyOnlineHosts.length > 0) {
+      return (
+        <EmptyState
+          icon="activity"
+          title={`主机「${hostFilter}」当前无项目或对话`}
+          description="该主机已在线配对，当前检测到 0 个项目、0 条近期对话。"
+        />
+      )
+    }
     return (
       <EmptyState
         icon="activity"
@@ -1782,19 +2252,12 @@ function MonitoringDashboard(props: {
         </Stack>
       ) : null}
 
-      {unreadIdleAgents.length > 0 ? (
-        <Stack gap="xs">
-          <Row justify="between" align="center">
-            <Text weight="semibold" size="sm">
-              最近未读会话（空闲待命）
-            </Text>
-            <Badge tone="warning">{unreadIdleAgents.length}</Badge>
-          </Row>
-          {unreadIdleAgents.slice(0, 8).map((task) => (
-            <AgentTaskCard key={`mon-unread:${task.id}`} task={task} busyId={busyId} />
-          ))}
-        </Stack>
-      ) : null}
+      <HostProjectsSection
+        activeHostGroups={activeHostGroups}
+        emptyOnlineHosts={emptyOnlineHosts}
+        busyId={busyId}
+        showEmptyOnlineHostsLine={!query && projectFilter === '__all__'}
+      />
     </Stack>
   )
 }
@@ -2096,11 +2559,15 @@ export default function GlobalAgentMonitorPanel() {
 
   const counts = snapshot?.counts ?? EMPTY_COUNTS
   const hosts = snapshot?.hosts ?? []
+  const allHostProjects = resolveSnapshotHostProjects(snapshot)
   const offlineHosts = hosts.filter((h) => !h.reachable)
 
   // Build host filter options
   const hostNames = new Set<string>()
   for (const h of hosts) hostNames.add(h.name)
+  for (const hp of allHostProjects) {
+    if (hp.hostLabel) hostNames.add(hp.hostLabel)
+  }
   for (const t of snapshot?.tasks ?? []) {
     if (t.hostName) hostNames.add(t.hostName)
   }
@@ -2118,10 +2585,31 @@ export default function GlobalAgentMonitorPanel() {
     ? hostFilter
     : '__all__'
 
-  // Build project filter options
+  // Build project filter options (includes local + all online remote hosts' projects, linked with host filter)
+  const hostNameById = new Map<string, string>()
+  for (const h of hosts) hostNameById.set(h.id, h.name)
+
   const projectNames = new Set<string>()
-  for (const p of snapshot?.projects ?? []) projectNames.add(p.name)
+  for (const hp of allHostProjects) {
+    if (effectiveHostFilter !== '__all__' && hp.hostLabel !== effectiveHostFilter) continue
+    projectNames.add(hp.displayName)
+  }
+  for (const p of snapshot?.projects ?? []) {
+    if (p.hidden) continue
+    if (effectiveHostFilter !== '__all__') {
+      const pHosts =
+        p.hostNames && p.hostNames.length > 0
+          ? p.hostNames
+          : [
+              p.hostName ??
+                (p.hostId && p.hostId !== 'local' ? (hostNameById.get(p.hostId) ?? p.hostId) : '本机')
+            ]
+      if (!pHosts.includes(effectiveHostFilter)) continue
+    }
+    projectNames.add(p.name)
+  }
   for (const t of snapshot?.tasks ?? []) {
+    if (effectiveHostFilter !== '__all__' && t.hostName !== effectiveHostFilter) continue
     if (t.projectName) projectNames.add(t.projectName)
   }
   const projectOptions = [
@@ -2203,7 +2691,6 @@ export default function GlobalAgentMonitorPanel() {
 
   const attentionAgents = filterTasks((t) => isAttentionState(t.state))
   const workingAgents = filterTasks((t) => t.state === 'working')
-  const unreadIdleAgents = filterTasks((t) => t.state === 'idle' && t.unread)
   const activeHostAgents = filterTasks((t) => t.state !== 'history')
   const historyAgents = filterTasks((t) => t.state === 'history')
 
@@ -2360,7 +2847,9 @@ export default function GlobalAgentMonitorPanel() {
               onChange={(val) => set(botFilterAtom, val)}
             />
           ) : null}
-          {activeTab !== 'tasks' && projectOptions.length > 2 ? (
+          {activeTab !== 'tasks' &&
+          (projectOptions.length > 2 ||
+            (effectiveHostFilter !== '__all__' && projectOptions.length > 1)) ? (
             <Select
               label="按项目筛选"
               labelHidden
@@ -2388,11 +2877,16 @@ export default function GlobalAgentMonitorPanel() {
         <Tab value="monitoring" label="监控中">
           {activeTab === 'monitoring' ? (
             <MonitoringDashboard
+              hosts={hosts}
+              hostProjects={allHostProjects}
               attentionAgents={attentionAgents}
               needsYouItems={needsYouBotItems}
               workingAgents={workingAgents}
               activeBotItems={activeBotItems}
-              unreadIdleAgents={unreadIdleAgents}
+              allRecentAgents={activeHostAgents}
+              hostFilter={effectiveHostFilter}
+              projectFilter={effectiveProjectFilter}
+              query={query}
               busyId={busyId}
               hasFilter={hasFilter}
             />

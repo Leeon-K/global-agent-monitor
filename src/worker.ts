@@ -3,7 +3,8 @@ import {
   getActiveOrcaCliCollector,
   type BotItemShowDetail,
   type BotWorkEntry,
-  type CliAgentEntry
+  type CliAgentEntry,
+  type CliRepoEntry
 } from './orca-cli'
 import {
   computeBotItemProgress,
@@ -19,6 +20,7 @@ import type {
   AgentTaskItem,
   AutomationItem,
   BotItem,
+  HostProject,
   HostStatus,
   LinkedAgentInfo,
   MonitorCounts,
@@ -352,6 +354,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // Cross-host & Bot Items state collected from `orca` CLI
   let cliAgents: CliAgentEntry[] = []
+  let cliRepos: CliRepoEntry[] = []
   let cliBotItems: BotItem[] = []
   let cliBotWorks: BotWorkEntry[] = []
   const taskDetailCache = new Map<string, CachedTaskDetail>()
@@ -363,7 +366,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       reachable: true,
       error: null,
       agentCount: 0,
-      workingCount: 0
+      workingCount: 0,
+      projectCount: 0
     }
   ]
   let cliAvailable = true
@@ -557,12 +561,14 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (result.available) {
           clearDegraded('orca.cli')
           cliAgents = result.agents
+          cliRepos = result.repos ?? []
           cliBotItems = result.botItems
           cliBotWorks = result.botWorks ?? []
           cliHosts = result.hosts
           await prefetchActiveBotItemDetails(cliBotItems)
         } else {
           cliAgents = []
+          cliRepos = []
           cliBotItems = []
           cliBotWorks = []
           cliHosts = result.hosts
@@ -1229,6 +1235,107 @@ export default function activate(orca: OrcaWorkerApi): void {
       return undefined
     }
 
+    // Merge local Host API projects + CLI repos from local and all reachable remote hosts
+    const cliHostNameById = new Map<string, string>()
+    for (const h of cliHosts) {
+      cliHostNameById.set(h.id, h.name)
+    }
+
+    const hostProjects: HostProject[] = []
+    const hiddenLocalProjects: ProjectSummary[] = []
+    const hostProjectLookup = new Map<string, HostProject[]>()
+
+    const upsertHostProject = (candidate: HostProject): void => {
+      const list = hostProjectLookup.get(candidate.hostId) ?? []
+      const candNormPath = normalizePathForMatch(candidate.path)?.toLowerCase() ?? null
+      const candLowerName = candidate.displayName.trim().toLowerCase()
+
+      const existing = list.find((item) => {
+        if (item.repoId && candidate.repoId && item.repoId === candidate.repoId) return true
+        const itemNormPath = normalizePathForMatch(item.path)?.toLowerCase() ?? null
+        if (candNormPath && itemNormPath && candNormPath === itemNormPath) return true
+        if (candLowerName && item.displayName.trim().toLowerCase() === candLowerName) return true
+        return false
+      })
+
+      if (existing) {
+        if (!existing.path && candidate.path) existing.path = candidate.path
+        if (!existing.repoId && candidate.repoId) existing.repoId = candidate.repoId
+        return
+      }
+
+      hostProjects.push(candidate)
+      list.push(candidate)
+      hostProjectLookup.set(candidate.hostId, list)
+    }
+
+    for (const p of projects.values()) {
+      if (p.hidden) {
+        hiddenLocalProjects.push(p)
+        continue
+      }
+      const hostId = p.hostId || 'local'
+      const isRemote = hostId !== 'local'
+      const hostLabel = isRemote ? (cliHostNameById.get(hostId) ?? hostId) : '本机'
+      upsertHostProject({
+        id: isRemote ? `${hostId}:${p.id}` : p.id,
+        repoId: p.id,
+        displayName: p.name,
+        path: p.path,
+        kind: p.kind,
+        hostId,
+        hostLabel,
+        isRemote
+      })
+    }
+
+    for (const repo of cliRepos) {
+      upsertHostProject({
+        id: repo.isRemote ? `${repo.hostId}:${repo.repoId}` : repo.repoId,
+        repoId: repo.repoId,
+        displayName: repo.displayName,
+        path: repo.path,
+        kind: repo.kind,
+        hostId: repo.hostId,
+        hostLabel: repo.hostLabel,
+        isRemote: repo.isRemote
+      })
+    }
+
+    const findMatchingHostProject = (
+      hostId: string,
+      repoId: string | null | undefined,
+      wsPath: string | null | undefined,
+      repoName: string | null | undefined
+    ): HostProject | undefined => {
+      const list = hostProjectLookup.get(hostId)
+      if (!list || list.length === 0) return undefined
+      if (repoId) {
+        const byId = list.find((p) => p.repoId === repoId)
+        if (byId) return byId
+      }
+      const normPath = normalizePathForMatch(wsPath)?.toLowerCase()
+      if (normPath) {
+        let bestPathMatch: HostProject | undefined
+        for (const p of list) {
+          const pNorm = normalizePathForMatch(p.path)?.toLowerCase()
+          if (!pNorm) continue
+          if (normPath === pNorm || normPath.startsWith(`${pNorm}/`) || normPath.startsWith(`${pNorm}\\`)) {
+            if (!bestPathMatch || pNorm.length > (normalizePathForMatch(bestPathMatch.path)?.length ?? 0)) {
+              bestPathMatch = p
+            }
+          }
+        }
+        if (bestPathMatch) return bestPathMatch
+      }
+      if (repoName) {
+        const lowerName = repoName.trim().toLowerCase()
+        const byName = list.find((p) => p.displayName.trim().toLowerCase() === lowerName)
+        if (byName) return byName
+      }
+      return undefined
+    }
+
     // 1. Live agents from Host API (`agents.list` and `agent.status.changed`)
     for (const record of liveAgents.values()) {
       const wsId = resolveWorkspaceId(record.workspaceId)
@@ -1468,6 +1575,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       const wsIdForTask = localWs?.id ?? cli.worktreeId
       const cliTerminalHandle =
         cli.terminalHandle ?? cli.terminalId ?? formatSessionHandle(cli.sessionId)
+      const matchedHostProject = findMatchingHostProject(
+        cli.hostId,
+        cli.repoId,
+        cli.path ?? localWs?.path,
+        cli.repoName
+      )
 
       tasks.push({
         id: cli.key,
@@ -1475,8 +1588,12 @@ export default function activate(orca: OrcaWorkerApi): void {
         workspaceId: wsIdForTask,
         workspaceName: localWs?.name ?? cli.workspaceName,
         workspaceKind: localWs?.kind ?? cli.workspaceKind,
-        projectId: localWs?.projectId ?? null,
-        projectName: localProject?.name ?? localWs?.projectName ?? cli.repoName,
+        projectId: localWs?.projectId ?? matchedHostProject?.id ?? cli.repoId ?? null,
+        projectName:
+          localProject?.name ??
+          localWs?.projectName ??
+          matchedHostProject?.displayName ??
+          cli.repoName,
         branch: normalizeBranchName(cli.branch ?? localWs?.branch ?? session?.branch),
         pathShort: shortenPath(cli.path ?? localWs?.path),
         hostId: cli.hostId,
@@ -1672,10 +1789,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     const dedupedTasks = deduplicateWorkingTasks(tasks, workspaces)
     dedupedTasks.sort(compareTasks)
 
-    // Reconcile per-host counts from merged tasks (excluding history sessions)
+    // Reconcile per-host counts from merged tasks & hostProjects (excluding history sessions)
     const hostMap = new Map<string, HostStatus>()
     for (const h of cliHosts) {
-      hostMap.set(h.id, { ...h, agentCount: 0, workingCount: 0 })
+      hostMap.set(h.id, { ...h, agentCount: 0, workingCount: 0, projectCount: 0 })
     }
     if (!hostMap.has('local')) {
       hostMap.set('local', {
@@ -1685,8 +1802,27 @@ export default function activate(orca: OrcaWorkerApi): void {
         reachable: true,
         error: null,
         agentCount: 0,
-        workingCount: 0
+        workingCount: 0,
+        projectCount: 0
       })
+    }
+
+    for (const hp of hostProjects) {
+      let hostEntry = hostMap.get(hp.hostId)
+      if (!hostEntry) {
+        hostEntry = {
+          id: hp.hostId,
+          name: hp.hostLabel,
+          isLocal: !hp.isRemote,
+          reachable: true,
+          error: null,
+          agentCount: 0,
+          workingCount: 0,
+          projectCount: 0
+        }
+        hostMap.set(hp.hostId, hostEntry)
+      }
+      hostEntry.projectCount = (hostEntry.projectCount ?? 0) + 1
     }
 
     let working = 0
@@ -1778,7 +1914,54 @@ export default function activate(orca: OrcaWorkerApi): void {
       offlineHosts
     }
 
-    const projectList = Array.from(projects.values()).sort((a, b) => a.name.localeCompare(b.name))
+    // Aggregate host lists per project name so UI can show host ownership & cross-filter
+    const hostIdsByProjectName = new Map<string, Set<string>>()
+    const hostNamesByProjectName = new Map<string, Set<string>>()
+    const recordProjectHost = (projectName: string, hostId: string, hostLabel: string): void => {
+      const ids = hostIdsByProjectName.get(projectName) ?? new Set<string>()
+      ids.add(hostId)
+      hostIdsByProjectName.set(projectName, ids)
+      const names = hostNamesByProjectName.get(projectName) ?? new Set<string>()
+      names.add(hostLabel)
+      hostNamesByProjectName.set(projectName, names)
+    }
+
+    for (const hp of hostProjects) {
+      recordProjectHost(hp.displayName, hp.hostId, hp.hostLabel)
+    }
+
+    const sortedHostProjects = hostProjects.slice().sort((a, b) => {
+      if (a.isRemote !== b.isRemote) return a.isRemote ? -1 : 1
+      const hostDiff = a.hostLabel.localeCompare(b.hostLabel)
+      if (hostDiff !== 0) return hostDiff
+      return a.displayName.localeCompare(b.displayName)
+    })
+
+    const projectList: ProjectSummary[] = [
+      ...sortedHostProjects.map((hp) => ({
+        id: hp.id,
+        name: hp.displayName,
+        kind: hp.kind,
+        hostId: hp.hostId,
+        hostName: hp.hostLabel,
+        isRemote: hp.isRemote,
+        hostIds: Array.from(hostIdsByProjectName.get(hp.displayName) ?? [hp.hostId]),
+        hostNames: Array.from(hostNamesByProjectName.get(hp.displayName) ?? [hp.hostLabel]),
+        path: hp.path,
+        hidden: false
+      })),
+      ...hiddenLocalProjects.map((p) => ({
+        ...p,
+        hostName: p.hostId && p.hostId !== 'local' ? (cliHostNameById.get(p.hostId) ?? p.hostId) : '本机',
+        isRemote: Boolean(p.hostId && p.hostId !== 'local'),
+        hostIds: [p.hostId ?? 'local'],
+        hostNames: [p.hostId && p.hostId !== 'local' ? (cliHostNameById.get(p.hostId) ?? p.hostId) : '本机']
+      }))
+    ].sort((a, b) => {
+      const nameDiff = a.name.localeCompare(b.name)
+      if (nameDiff !== 0) return nameDiff
+      return (a.hostName ?? '').localeCompare(b.hostName ?? '')
+    })
     const workspaceList = Array.from(workspaces.values()).sort((a, b) => {
       if (a.focused !== b.focused) return a.focused ? -1 : 1
       return a.name.localeCompare(b.name)
@@ -1789,6 +1972,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       cliUpdatedAt,
       focusedWorkspaceId,
       hosts,
+      hostProjects: sortedHostProjects,
       projects: projectList,
       workspaces: workspaceList,
       tasks: dedupedTasks,

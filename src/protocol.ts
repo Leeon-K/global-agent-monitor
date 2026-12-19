@@ -1,4 +1,4 @@
-// Panel <-> worker typed contract for global-agent-monitor v0.3.0.
+// Panel <-> worker typed contract for global-agent-monitor v0.3.1.
 
 /** Raw state emitted by Orca Host API (`agents.list` / `agent.status.changed`). */
 export type RawHostAgentState = 'working' | 'blocked' | 'waiting' | 'done'
@@ -183,6 +183,19 @@ export interface HostStatus {
   error: string | null
   agentCount: number
   workingCount: number
+  projectCount?: number
+}
+
+export interface HostProject {
+  /** Globally unique key across hosts (e.g. `${hostId}:${repoId}` for remote or `repoId` for local) */
+  id: string
+  repoId: string
+  displayName: string
+  path: string
+  kind: 'git' | 'folder'
+  hostId: string
+  hostLabel: string
+  isRemote: boolean
 }
 
 export interface ProjectSummary {
@@ -190,6 +203,12 @@ export interface ProjectSummary {
   name: string
   kind: 'git' | 'folder'
   hostId: string | null
+  hostName?: string
+  isRemote?: boolean
+  /** All host IDs where a project with this display name exists */
+  hostIds?: string[]
+  /** All host labels (e.g. ['b300-lck', '本机']) where a project with this display name exists */
+  hostNames?: string[]
   path: string
   hidden: boolean
 }
@@ -334,6 +353,7 @@ export interface MonitorSnapshot {
   cliUpdatedAt: number | null
   focusedWorkspaceId: string | null
   hosts: HostStatus[]
+  hostProjects?: HostProject[]
   projects: ProjectSummary[]
   workspaces: WorkspaceSummary[]
   tasks: AgentTaskItem[]

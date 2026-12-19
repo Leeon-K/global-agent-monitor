@@ -473,3 +473,199 @@ test('switchTerminal invokes local and remote orca terminal switch and translate
   assert.equal(staleRes.ok, false)
   assert.match(staleRes.errorMessage ?? '', /句柄已失效/)
 })
+
+test('v0.3.1: concurrently collects local and remote repo list alongside worktree ps, preserving 0-conversation remote projects and isolating offline hosts', async () => {
+  const invocations: string[] = []
+
+  const executor: CliExecutor = async (_bin, args) => {
+    const cmd = args.join(' ')
+    invocations.push(cmd)
+
+    if (cmd.startsWith('environment list')) {
+      return {
+        exitCode: 0,
+        stderr: '',
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            environments: [
+              { id: 'env-b300', name: 'b300-lck' },
+              { id: 'env-empty', name: 'baidu-infra-h800-00' },
+              { id: 'env-offline', name: 'baige-h100x2' }
+            ]
+          }
+        })
+      }
+    }
+
+    if (cmd === 'repo list --json') {
+      return {
+        exitCode: 0,
+        stderr: '',
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            repos: [
+              {
+                id: 'local-repo-1',
+                path: '/Users/leeon/Desktop/coding/global-agent-monitor',
+                displayName: 'global-agent-monitor',
+                kind: 'git'
+              },
+              {
+                id: 'local-repo-2',
+                path: '/Users/leeon/Desktop/coding/roboserve',
+                displayName: 'roboserve',
+                kind: 'folder'
+              }
+            ]
+          }
+        })
+      }
+    }
+
+    if (cmd === 'repo list --environment b300-lck --json') {
+      return {
+        exitCode: 0,
+        stderr: '',
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            repos: [
+              {
+                id: '4356ad34-79fc-4152-8428-349e9327007a',
+                path: '/root/workspace/roboserve-noca-8700',
+                displayName: 'roboserve-noca-8700',
+                kind: 'folder'
+              },
+              {
+                id: '7d65ae2b-3b78-43f5-a5c0-a3e3d7b52057',
+                path: '/home/lichangkang/b300-develop',
+                displayName: 'b300-develop',
+                kind: 'folder'
+              }
+            ]
+          }
+        })
+      }
+    }
+
+    if (cmd.startsWith('worktree ps --environment b300-lck')) {
+      return {
+        exitCode: 0,
+        stderr: '',
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            worktrees: [
+              {
+                workspaceKind: 'git',
+                worktreeId: '4356ad34-79fc-4152-8428-349e9327007a::/root/workspace/roboserve-noca-8700',
+                repoId: '4356ad34-79fc-4152-8428-349e9327007a',
+                repo: 'roboserve-noca-8700',
+                path: '/root/workspace/roboserve-noca-8700',
+                branch: '',
+                displayName: 'roboserve-noca-8700',
+                lastActivityAt: NOW - 30_000,
+                agents: [
+                  {
+                    paneKey: 'structured-agent-session-8821ea77-253d-4a2d-8508-a701a624f611',
+                    address: 'orca_session_id:8821ea77-253d-4a2d-8508-a701a624f611',
+                    orcaSessionId: '8821ea77-253d-4a2d-8508-a701a624f611',
+                    state: 'done',
+                    agentType: 'antigravity',
+                    prompt: '怎么training free的只跑4步去噪？',
+                    conversationName: '核对 B300 8772 部署与算法文档对齐',
+                    lastAssistantMessage: '推理时天然可以不重训直接把 ODE 步数改小到 4 步。',
+                    updatedAt: NOW - 25_000
+                  }
+                ]
+              },
+              {
+                workspaceKind: 'git',
+                worktreeId: '7d65ae2b-3b78-43f5-a5c0-a3e3d7b52057::/home/lichangkang/b300-develop',
+                repoId: '7d65ae2b-3b78-43f5-a5c0-a3e3d7b52057',
+                repo: 'b300-develop',
+                path: '/home/lichangkang/b300-develop',
+                branch: '',
+                displayName: 'b300-develop',
+                lastActivityAt: NOW - 10_000,
+                agents: []
+              }
+            ]
+          }
+        })
+      }
+    }
+
+    if (cmd.includes('--environment baidu-infra-h800-00')) {
+      return {
+        exitCode: 0,
+        stderr: '',
+        stdout: JSON.stringify({
+          ok: true,
+          result: { worktrees: [], repos: [] }
+        })
+      }
+    }
+
+    if (cmd.includes('--environment baige-h100x2')) {
+      return {
+        exitCode: 1,
+        stderr: '',
+        stdout: JSON.stringify({
+          ok: false,
+          error: { code: 'remote_runtime_unavailable', message: 'offline' }
+        })
+      }
+    }
+
+    if (cmd.startsWith('worktree ps --limit')) {
+      return { exitCode: 0, stderr: '', stdout: JSON.stringify({ ok: true, result: { worktrees: [] } }) }
+    }
+
+    if (cmd.startsWith('bot list')) {
+      return { exitCode: 0, stderr: '', stdout: JSON.stringify({ ok: true, result: { bots: [] } }) }
+    }
+
+    return { exitCode: 0, stderr: '', stdout: JSON.stringify({ ok: true, result: {} }) }
+  }
+
+  const collector = createOrcaCliCollector({ bin: '/mock/orca', executor, timeoutMs: 2_000 })
+  const res = await collector.collect()
+
+  assert.equal(res.available, true)
+  assert.ok(invocations.includes('repo list --json'))
+  assert.ok(invocations.includes('repo list --environment b300-lck --json'))
+  assert.ok(invocations.includes('repo list --environment baidu-infra-h800-00 --json'))
+  assert.ok(invocations.includes('repo list --environment baige-h100x2 --json'))
+
+  // Both local and remote repos (including 0-conversation b300-develop) are collected
+  const repos = res.repos ?? []
+  assert.equal(repos.length, 4)
+  const b300Develop = repos.find((r) => r.displayName === 'b300-develop')
+  assert.ok(b300Develop)
+  assert.equal(b300Develop.hostId, 'env-b300')
+  assert.equal(b300Develop.hostLabel, 'b300-lck')
+  assert.equal(b300Develop.isRemote, true)
+  assert.equal(b300Develop.path, '/home/lichangkang/b300-develop')
+
+  // Host counts reflect projectCount & offline isolation
+  const b300Host = res.hosts.find((h) => h.name === 'b300-lck')
+  const emptyHost = res.hosts.find((h) => h.name === 'baidu-infra-h800-00')
+  const offlineHost = res.hosts.find((h) => h.name === 'baige-h100x2')
+  assert.equal(b300Host?.reachable, true)
+  assert.equal(b300Host?.projectCount, 2)
+  assert.equal(b300Host?.agentCount, 1)
+  assert.equal(emptyHost?.reachable, true)
+  assert.equal(emptyHost?.projectCount, 0)
+  assert.equal(emptyHost?.agentCount, 0)
+  assert.equal(offlineHost?.reachable, false)
+
+  // Remote idle conversation retains conversationName title and repoId
+  const b300Agent = res.agents.find((a) => a.hostName === 'b300-lck')
+  assert.ok(b300Agent)
+  assert.equal(b300Agent.state, 'idle')
+  assert.equal(b300Agent.title, '核对 B300 8772 部署与算法文档对齐')
+  assert.equal(b300Agent.repoId, '4356ad34-79fc-4152-8428-349e9327007a')
+})

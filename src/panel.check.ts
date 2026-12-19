@@ -8,13 +8,70 @@ const monitoringProgressSnapshot: MonitorSnapshot = {
   cliUpdatedAt: BASE_TIME - 4_000,
   focusedWorkspaceId: 'ws-monitor',
   hosts: [
-    { id: 'local', name: '本机', isLocal: true, reachable: true, error: null, agentCount: 3, workingCount: 2 },
-    { id: 'env-h800', name: 'h800-lck', isLocal: false, reachable: true, error: null, agentCount: 1, workingCount: 1 },
-    { id: 'env-baige', name: 'baige-h100x2', isLocal: false, reachable: false, error: '远端离线或不可达', agentCount: 0, workingCount: 0 }
+    { id: 'local', name: '本机', isLocal: true, reachable: true, error: null, agentCount: 2, workingCount: 1, projectCount: 2 },
+    { id: 'env-b300', name: 'b300-lck', isLocal: false, reachable: true, error: null, agentCount: 1, workingCount: 0, projectCount: 2 },
+    { id: 'env-h800', name: 'h800-lck', isLocal: false, reachable: true, error: null, agentCount: 1, workingCount: 1, projectCount: 1 },
+    { id: 'env-empty', name: 'baidu-infra-h800-00', isLocal: false, reachable: true, error: null, agentCount: 0, workingCount: 0, projectCount: 0 },
+    { id: 'env-baige', name: 'baige-h100x2', isLocal: false, reachable: false, error: '远端离线或不可达', agentCount: 0, workingCount: 0, projectCount: 0 }
+  ],
+  hostProjects: [
+    {
+      id: 'env-b300:repo-noca',
+      repoId: 'repo-noca',
+      displayName: 'roboserve-noca-8700',
+      path: '/root/workspace/roboserve-noca-8700',
+      kind: 'folder',
+      hostId: 'env-b300',
+      hostLabel: 'b300-lck',
+      isRemote: true
+    },
+    {
+      id: 'env-b300:repo-b300-dev',
+      repoId: 'repo-b300-dev',
+      displayName: 'b300-develop',
+      path: '/home/lichangkang/b300-develop',
+      kind: 'folder',
+      hostId: 'env-b300',
+      hostLabel: 'b300-lck',
+      isRemote: true
+    },
+    {
+      id: 'env-h800:proj-robo',
+      repoId: 'proj-robo',
+      displayName: 'RoboServe',
+      path: '/home/dev/RoboServe',
+      kind: 'git',
+      hostId: 'env-h800',
+      hostLabel: 'h800-lck',
+      isRemote: true
+    },
+    {
+      id: 'proj-monitor',
+      repoId: 'proj-monitor',
+      displayName: 'global-agent-monitor',
+      path: '/Users/dev/global-agent-monitor',
+      kind: 'git',
+      hostId: 'local',
+      hostLabel: '本机',
+      isRemote: false
+    },
+    {
+      id: 'proj-local-robo',
+      repoId: 'proj-local-robo',
+      displayName: 'roboserve',
+      path: '/Users/dev/roboserve',
+      kind: 'folder',
+      hostId: 'local',
+      hostLabel: '本机',
+      isRemote: false
+    }
   ],
   projects: [
-    { id: 'proj-monitor', name: 'global-agent-monitor', kind: 'git', hostId: 'local', path: '/Users/dev/global-agent-monitor', hidden: false },
-    { id: 'proj-robo', name: 'RoboServe', kind: 'git', hostId: 'env-h800', path: '/home/dev/RoboServe', hidden: false }
+    { id: 'env-b300:repo-b300-dev', name: 'b300-develop', kind: 'folder', hostId: 'env-b300', hostName: 'b300-lck', isRemote: true, hostIds: ['env-b300'], hostNames: ['b300-lck'], path: '/home/lichangkang/b300-develop', hidden: false },
+    { id: 'proj-monitor', name: 'global-agent-monitor', kind: 'git', hostId: 'local', hostName: '本机', isRemote: false, hostIds: ['local'], hostNames: ['本机'], path: '/Users/dev/global-agent-monitor', hidden: false },
+    { id: 'proj-local-robo', name: 'roboserve', kind: 'folder', hostId: 'local', hostName: '本机', isRemote: false, hostIds: ['local'], hostNames: ['本机'], path: '/Users/dev/roboserve', hidden: false },
+    { id: 'env-b300:repo-noca', name: 'roboserve-noca-8700', kind: 'folder', hostId: 'env-b300', hostName: 'b300-lck', isRemote: true, hostIds: ['env-b300'], hostNames: ['b300-lck'], path: '/root/workspace/roboserve-noca-8700', hidden: false },
+    { id: 'env-h800:proj-robo', name: 'RoboServe', kind: 'git', hostId: 'env-h800', hostName: 'h800-lck', isRemote: true, hostIds: ['env-h800'], hostNames: ['h800-lck'], path: '/home/dev/RoboServe', hidden: false }
   ],
   workspaces: [
     {
@@ -179,6 +236,47 @@ const monitoringProgressSnapshot: MonitorSnapshot = {
       totalTokens: 12_400,
       lastAsked: '对比 B30Z 和 B300 还有其他 Blackwell 架构卡的关键参数',
       lastSaid: '已完成参数对比表，B30Z 对应内部别名，关键带宽与 FP4 算力指标已列出。',
+      latestTool: null,
+      progress: null,
+      toolBreakdown: null
+    },
+    {
+      id: 'cli:env-b300:sess-noca-idle',
+      source: 'cli',
+      workspaceId: 'repo-noca::/root/workspace/roboserve-noca-8700',
+      workspaceName: 'roboserve-noca-8700',
+      workspaceKind: 'worktree',
+      projectId: 'env-b300:repo-noca',
+      projectName: 'roboserve-noca-8700',
+      branch: null,
+      pathShort: '/root/workspace/roboserve-noca-8700',
+      hostId: 'env-b300',
+      hostName: 'b300-lck',
+      isRemote: true,
+      botName: null,
+      terminalId: null,
+      terminalHandle: 'orca_session_id:8821ea77-253d-4a2d-8508-a701a624f611',
+      terminalTitle: null,
+      paneKey: 'pane-b300',
+      sessionId: '8821ea77-253d-4a2d-8508-a701a624f611',
+      agent: 'antigravity',
+      title: '核对 B300 8772 部署与算法文档对齐',
+      taskTitle: null,
+      state: 'idle',
+      outcome: 'success',
+      startedAt: BASE_TIME - 600_000,
+      updatedAt: BASE_TIME - 30_000,
+      lastEventAt: null,
+      silentMs: null,
+      stalled: false,
+      focused: false,
+      unread: false,
+      canFocus: true,
+      canResume: false,
+      messageCount: null,
+      totalTokens: null,
+      lastAsked: '怎么training free的只跑4步去噪？',
+      lastSaid: '因为使用连续时间 Flow Matching，推理时可直接将 ODE 步数改小到 4 步。',
       latestTool: null,
       progress: null,
       toolBreakdown: null
@@ -369,16 +467,16 @@ const monitoringProgressSnapshot: MonitorSnapshot = {
   toolActivities: [],
   automations: [],
   counts: {
-    total: 3,
+    total: 4,
     working: 2,
     needsAttention: 0,
     agentAttention: 0,
     blocked: 0,
     waiting: 0,
-    idle: 1,
+    idle: 2,
     history: 0,
     unread: 1,
-    unreadOrIdle: 1,
+    unreadOrIdle: 2,
     activeBotItems: 2,
     botNeedsYou: 0,
     botInProgress: 1,
@@ -663,8 +761,9 @@ const emptySnapshot: MonitorSnapshot = {
   cliUpdatedAt: BASE_TIME,
   focusedWorkspaceId: null,
   hosts: [
-    { id: 'local', name: '本机', isLocal: true, reachable: true, error: null, agentCount: 0, workingCount: 0 }
+    { id: 'local', name: '本机', isLocal: true, reachable: true, error: null, agentCount: 0, workingCount: 0, projectCount: 0 }
   ],
+  hostProjects: [],
   projects: [],
   workspaces: [],
   tasks: [],
@@ -711,6 +810,22 @@ export default defineCheck({
     theme: 'dark',
     requests: {
       'monitor.getSnapshot': () => monitoringProgressSnapshot
+    }
+  },
+  monitoringMultiHostProjectsLight: {
+    theme: 'light',
+    requests: {
+      'monitor.getSnapshot': () => ({
+        ...monitoringProgressSnapshot,
+        botItems: [],
+        tasks: monitoringProgressSnapshot.tasks.filter((t) => t.state === 'idle'),
+        counts: {
+          ...monitoringProgressSnapshot.counts,
+          working: 0,
+          activeBotItems: 0,
+          botTotal: 0
+        }
+      })
     }
   },
   taskCardsWithProgress: {

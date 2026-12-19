@@ -43,12 +43,23 @@ export type CliExecutor = (
   options: { timeoutMs: number }
 ) => Promise<CliExecResult>
 
+export interface CliRepoEntry {
+  repoId: string
+  displayName: string
+  path: string
+  kind: 'git' | 'folder'
+  hostId: string
+  hostLabel: string
+  isRemote: boolean
+}
+
 export interface CliAgentEntry {
   key: string
   hostId: string
   hostName: string
   isRemote: boolean
   worktreeId: string | null
+  repoId?: string | null
   repoName: string
   workspaceName: string
   workspaceKind: 'worktree' | 'folder'
@@ -115,6 +126,7 @@ export interface CliCollectResult {
   degradedReason: string | null
   collectedAt: number
   hosts: HostStatus[]
+  repos?: CliRepoEntry[]
   agents: CliAgentEntry[]
   botItems: BotItem[]
   botWorks?: BotWorkEntry[]
@@ -666,6 +678,48 @@ function parseBotWorkListResult(
   return works
 }
 
+export function parseRepoListResult(
+  result: Record<string, unknown>,
+  hostInfo: { id: string; name: string; isRemote: boolean }
+): CliRepoEntry[] {
+  const rawRepos = Array.isArray(result.repos) ? result.repos : []
+  const repos: CliRepoEntry[] = []
+  const seen = new Set<string>()
+
+  for (const raw of rawRepos) {
+    const obj = asRecord(raw)
+    if (!obj) continue
+    if (obj.hidden === true) continue
+
+    const path = asString(obj.path) ?? ''
+    const displayName =
+      asString(obj.displayName) ??
+      asString(obj.name) ??
+      (path ? basenameFromPath(path) : null)
+    const repoId = asString(obj.id) ?? (path || displayName)
+    if (!repoId || !displayName) continue
+
+    const dedupKey = `${hostInfo.id}:${repoId}`
+    if (seen.has(dedupKey)) continue
+    seen.add(dedupKey)
+
+    const rawKind = asString(obj.kind)?.toLowerCase()
+    const kind: 'git' | 'folder' = rawKind === 'folder' ? 'folder' : 'git'
+
+    repos.push({
+      repoId,
+      displayName,
+      path,
+      kind,
+      hostId: hostInfo.id,
+      hostLabel: hostInfo.name,
+      isRemote: hostInfo.isRemote
+    })
+  }
+
+  return repos
+}
+
 function parseWorktreePsResult(
   result: Record<string, unknown>,
   hostInfo: { id: string; name: string; isRemote: boolean },
@@ -680,6 +734,7 @@ function parseWorktreePsResult(
     if (wt.isArchived === true) continue
 
     const worktreeId = asString(wt.worktreeId)
+    const repoId = asString(wt.repoId)
     const wtPath = asString(wt.path)
     const repoName =
       asString(wt.repo) ??
@@ -734,11 +789,13 @@ function parseWorktreePsResult(
         160
       )
 
+      const usableConversationName =
+        conversationName && conversationName !== botName ? conversationName : null
       const title =
         taskTitle ||
+        usableConversationName ||
         displayName ||
         activityTitle ||
-        (conversationName && conversationName !== botName ? conversationName : null) ||
         (lastAsked ? truncateText(lastAsked, 64) : null) ||
         conversationName ||
         `${workspaceName} 会话`
@@ -778,6 +835,7 @@ function parseWorktreePsResult(
         hostName: hostInfo.name,
         isRemote: hostInfo.isRemote,
         worktreeId,
+        repoId,
         repoName,
         workspaceName,
         workspaceKind,
@@ -864,17 +922,24 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
       const collectedAt = Date.now()
       const bin = resolveBin()
 
-      // Phase 1: fetch paired environments, local worktrees, and bot list concurrently
-      const [envCall, localPsCall, botListCall] = await Promise.all([
+      // Phase 1: fetch paired environments, local worktrees, local repos, and bot list concurrently
+      const [envCall, localPsCall, localRepoCall, botListCall] = await Promise.all([
         runJson(bin, ['environment', 'list', '--json']),
         runJson(bin, ['worktree', 'ps', '--limit', String(localLimit), '--json']),
+        runJson(bin, ['repo', 'list', '--json']),
         runJson(bin, ['bot', 'list', '--json'])
       ])
 
       const allNotFound =
-        envCall.raw.notFound && localPsCall.raw.notFound && botListCall.raw.notFound
+        envCall.raw.notFound &&
+        localPsCall.raw.notFound &&
+        localRepoCall.raw.notFound &&
+        botListCall.raw.notFound
       const allFailedWithoutJson =
-        !envCall.parsed?.ok && !localPsCall.parsed?.ok && !botListCall.parsed?.ok
+        !envCall.parsed?.ok &&
+        !localPsCall.parsed?.ok &&
+        !localRepoCall.parsed?.ok &&
+        !botListCall.parsed?.ok
 
       if (allNotFound || allFailedWithoutJson) {
         const reason = allNotFound
@@ -892,9 +957,11 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
               reachable: true,
               error: null,
               agentCount: 0,
-              workingCount: 0
+              workingCount: 0,
+              projectCount: 0
             }
           ],
+          repos: [],
           agents: [],
           botItems: [],
           botWorks: []
@@ -902,13 +969,21 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
       }
 
       const agents: CliAgentEntry[] = []
+      const repos: CliRepoEntry[] = []
       const hosts: HostStatus[] = []
 
-      // Local worktree ps results
+      // Local repo list & worktree ps results
+      const localHostInfo = { id: 'local', name: '本机', isRemote: false }
+      const localRepos =
+        localRepoCall.parsed?.ok && localRepoCall.parsed.result
+          ? parseRepoListResult(localRepoCall.parsed.result, localHostInfo)
+          : []
+      repos.push(...localRepos)
+
       if (localPsCall.parsed?.ok && localPsCall.parsed.result) {
         const localAgents = parseWorktreePsResult(
           localPsCall.parsed.result,
-          { id: 'local', name: '本机', isRemote: false },
+          localHostInfo,
           collectedAt
         )
         agents.push(...localAgents)
@@ -919,7 +994,8 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
           reachable: true,
           error: null,
           agentCount: localAgents.length,
-          workingCount: localAgents.filter((a) => a.state === 'working').length
+          workingCount: localAgents.filter((a) => a.state === 'working').length,
+          projectCount: localRepos.length
         })
       } else {
         hosts.push({
@@ -929,7 +1005,8 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
           reachable: true,
           error: null,
           agentCount: 0,
-          workingCount: 0
+          workingCount: 0,
+          projectCount: localRepos.length
         })
       }
 
@@ -966,23 +1043,32 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
         }
       }
 
-      // Phase 2: fetch all remote environments & all bots' items + work lists concurrently with independent fault isolation
+      // Phase 2: fetch all remote environments (worktree ps + repo list concurrently) & all bots' items + work lists with independent fault isolation
       const remotePromises = remoteEnvs.map(async (env) => {
-        const res = await runJson(bin, [
-          'worktree',
-          'ps',
-          '--environment',
-          env.name,
-          '--limit',
-          String(remoteLimit),
-          '--json'
+        const hostInfo = { id: env.id, name: env.name, isRemote: true }
+        const [psRes, repoRes] = await Promise.all([
+          runJson(bin, [
+            'worktree',
+            'ps',
+            '--environment',
+            env.name,
+            '--limit',
+            String(remoteLimit),
+            '--json'
+          ]),
+          runJson(bin, ['repo', 'list', '--environment', env.name, '--json'])
         ])
-        if (res.parsed?.ok && res.parsed.result) {
-          const remoteAgents = parseWorktreePsResult(
-            res.parsed.result,
-            { id: env.id, name: env.name, isRemote: true },
-            collectedAt
-          )
+
+        const psOk = Boolean(psRes.parsed?.ok && psRes.parsed.result)
+        const repoOk = Boolean(repoRes.parsed?.ok && repoRes.parsed.result)
+
+        if (psOk || repoOk) {
+          const remoteAgents = psOk
+            ? parseWorktreePsResult(psRes.parsed!.result!, hostInfo, collectedAt)
+            : []
+          const remoteRepos = repoOk
+            ? parseRepoListResult(repoRes.parsed!.result!, hostInfo)
+            : []
           return {
             host: {
               id: env.id,
@@ -991,9 +1077,11 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
               reachable: true,
               error: null,
               agentCount: remoteAgents.length,
-              workingCount: remoteAgents.filter((a) => a.state === 'working').length
+              workingCount: remoteAgents.filter((a) => a.state === 'working').length,
+              projectCount: remoteRepos.length
             } satisfies HostStatus,
-            agents: remoteAgents
+            agents: remoteAgents,
+            repos: remoteRepos
           }
         }
         return {
@@ -1002,11 +1090,13 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
             name: env.name,
             isLocal: false,
             reachable: false,
-            error: summarizeCliError(res.raw, res.parsed),
+            error: summarizeCliError(psRes.raw, psRes.parsed),
             agentCount: 0,
-            workingCount: 0
+            workingCount: 0,
+            projectCount: 0
           } satisfies HostStatus,
-          agents: [] as CliAgentEntry[]
+          agents: [] as CliAgentEntry[],
+          repos: [] as CliRepoEntry[]
         }
       })
 
@@ -1061,6 +1151,7 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
       for (const remote of remoteResults) {
         hosts.push(remote.host)
         agents.push(...remote.agents)
+        repos.push(...remote.repos)
       }
 
       const botItemsMap = new Map<string, BotItem>()
@@ -1078,6 +1169,7 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
         degradedReason: null,
         collectedAt,
         hosts,
+        repos,
         agents,
         botItems,
         botWorks

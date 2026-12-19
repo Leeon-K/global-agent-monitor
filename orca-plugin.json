@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "global-agent-monitor",
   "name": "全局 Agent 总览",
-  "version": "0.3.0",
-  "description": "跨主机实时监控本机与远端 GPU 服务器的 Agent 运行进度条、Bot 任务卡进度与代办清单、独立任务详情页、一键跳转对话与工作区、工具动态及自动化任务。",
+  "version": "0.3.1",
+  "description": "跨主机实时监控本机与远端 GPU 服务器的全部项目与近期对话、Agent 运行进度条、Bot 任务卡进度与代办清单、独立任务详情页、一键跳转对话与工作区、工具动态及自动化任务。",
   "engines": {
     "orca": ">=1.4.259"
   },

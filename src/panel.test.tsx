@@ -893,3 +893,306 @@ test('v0.3: renders Bot task card progress bars, opens dedicated task detail pag
   assert.deepEqual(view.warnings, [])
   assert.deepEqual(view.refusals, [])
 })
+
+test('v0.3.1: 监控中 renders host-grouped remote projects (including 0-conversation & idle chats), collapses empty online hosts and >8 chats, and supports linked host/project/search filtering', async () => {
+  const focusCalls: Record<string, unknown>[] = []
+  const manyLocalChats = Array.from({ length: 10 }, (_, idx) => ({
+    id: `cli:local:bot-chat-${idx + 1}`,
+    source: 'cli' as const,
+    workspaceId: 'folder:workerr',
+    workspaceName: 'Workerr',
+    workspaceKind: 'folder' as const,
+    projectId: null,
+    projectName: 'Bots',
+    branch: null,
+    pathShort: '~/.orca/bots/workerr',
+    hostId: 'local',
+    hostName: '本机',
+    isRemote: false,
+    botName: 'Workerr',
+    terminalId: null,
+    terminalHandle: `orca_session_id:bot-chat-${idx + 1}`,
+    terminalTitle: null,
+    paneKey: `pane-bot-${idx + 1}`,
+    sessionId: `bot-chat-${idx + 1}`,
+    agent: 'antigravity',
+    title: `本机巡检历史对话 #${idx + 1}`,
+    taskTitle: null,
+    state: 'idle' as const,
+    outcome: 'success' as const,
+    startedAt: NOW - (idx + 2) * 60_000,
+    updatedAt: NOW - (idx + 2) * 30_000,
+    lastEventAt: null,
+    silentMs: null,
+    stalled: false,
+    focused: false,
+    unread: idx === 0,
+    canFocus: true,
+    canResume: false,
+    messageCount: null,
+    totalTokens: null,
+    lastAsked: `问题 #${idx + 1}`,
+    lastSaid: `回复摘要 #${idx + 1}`,
+    latestTool: null,
+    progress: null,
+    toolBreakdown: null
+  }))
+
+  const snapshot: MonitorSnapshot = {
+    updatedAt: NOW,
+    cliUpdatedAt: NOW - 2_000,
+    focusedWorkspaceId: 'ws-local-monitor',
+    hosts: [
+      { id: 'local', name: '本机', isLocal: true, reachable: true, error: null, agentCount: 10, workingCount: 0, projectCount: 1 },
+      { id: 'env-b300', name: 'b300-lck', isLocal: false, reachable: true, error: null, agentCount: 1, workingCount: 0, projectCount: 2 },
+      { id: 'env-empty', name: 'baidu-infra-h800-00', isLocal: false, reachable: true, error: null, agentCount: 0, workingCount: 0, projectCount: 0 },
+      { id: 'env-offline', name: 'baige-h100x2', isLocal: false, reachable: false, error: '远端离线或不可达', agentCount: 0, workingCount: 0, projectCount: 0 }
+    ],
+    hostProjects: [
+      {
+        id: 'env-b300:repo-noca',
+        repoId: 'repo-noca',
+        displayName: 'roboserve-noca-8700',
+        path: '/root/workspace/roboserve-noca-8700',
+        kind: 'folder',
+        hostId: 'env-b300',
+        hostLabel: 'b300-lck',
+        isRemote: true
+      },
+      {
+        id: 'env-b300:repo-b300-dev',
+        repoId: 'repo-b300-dev',
+        displayName: 'b300-develop',
+        path: '/home/lichangkang/b300-develop',
+        kind: 'folder',
+        hostId: 'env-b300',
+        hostLabel: 'b300-lck',
+        isRemote: true
+      },
+      {
+        id: 'local-monitor',
+        repoId: 'local-monitor',
+        displayName: 'global-agent-monitor',
+        path: '/Users/leeon/Desktop/coding/global-agent-monitor',
+        kind: 'git',
+        hostId: 'local',
+        hostLabel: '本机',
+        isRemote: false
+      }
+    ],
+    projects: [
+      {
+        id: 'env-b300:repo-b300-dev',
+        name: 'b300-develop',
+        kind: 'folder',
+        hostId: 'env-b300',
+        hostName: 'b300-lck',
+        isRemote: true,
+        hostIds: ['env-b300'],
+        hostNames: ['b300-lck'],
+        path: '/home/lichangkang/b300-develop',
+        hidden: false
+      },
+      {
+        id: 'local-monitor',
+        name: 'global-agent-monitor',
+        kind: 'git',
+        hostId: 'local',
+        hostName: '本机',
+        isRemote: false,
+        hostIds: ['local'],
+        hostNames: ['本机'],
+        path: '/Users/leeon/Desktop/coding/global-agent-monitor',
+        hidden: false
+      },
+      {
+        id: 'env-b300:repo-noca',
+        name: 'roboserve-noca-8700',
+        kind: 'folder',
+        hostId: 'env-b300',
+        hostName: 'b300-lck',
+        isRemote: true,
+        hostIds: ['env-b300'],
+        hostNames: ['b300-lck'],
+        path: '/root/workspace/roboserve-noca-8700',
+        hidden: false
+      }
+    ],
+    workspaces: [],
+    tasks: [
+      {
+        id: 'cli:env-b300:sess-noca-idle',
+        source: 'cli',
+        workspaceId: 'repo-noca::/root/workspace/roboserve-noca-8700',
+        workspaceName: 'roboserve-noca-8700',
+        workspaceKind: 'worktree',
+        projectId: 'env-b300:repo-noca',
+        projectName: 'roboserve-noca-8700',
+        branch: null,
+        pathShort: '/root/workspace/roboserve-noca-8700',
+        hostId: 'env-b300',
+        hostName: 'b300-lck',
+        isRemote: true,
+        botName: null,
+        terminalId: null,
+        terminalHandle: 'orca_session_id:8821ea77',
+        terminalTitle: null,
+        paneKey: 'pane-noca',
+        sessionId: '8821ea77',
+        agent: 'antigravity',
+        title: '核对 B300 8772 部署与算法文档对齐',
+        taskTitle: null,
+        state: 'idle',
+        outcome: 'success',
+        startedAt: NOW - 100_000,
+        updatedAt: NOW - 15_000,
+        lastEventAt: null,
+        silentMs: null,
+        stalled: false,
+        focused: false,
+        unread: false,
+        canFocus: true,
+        canResume: false,
+        messageCount: null,
+        totalTokens: null,
+        lastAsked: '怎么training free的只跑4步去噪？',
+        lastSaid: '推理时天然可以不重训直接把 ODE 步数改小到 4 步。',
+        latestTool: null,
+        progress: null,
+        toolBreakdown: null
+      },
+      ...manyLocalChats
+    ],
+    botItems: [],
+    toolActivities: [],
+    automations: [],
+    counts: {
+      total: 11,
+      working: 0,
+      needsAttention: 0,
+      agentAttention: 0,
+      blocked: 0,
+      waiting: 0,
+      idle: 11,
+      history: 0,
+      unread: 1,
+      unreadOrIdle: 11,
+      activeBotItems: 0,
+      botNeedsYou: 0,
+      botInProgress: 0,
+      botWaiting: 0,
+      botPlanned: 0,
+      botDone: 0,
+      botTotal: 0,
+      automations: 0,
+      enabledAutomations: 0,
+      toolsRunning: 0,
+      toolsTotal: 0,
+      offlineHosts: 1
+    },
+    degraded: [],
+    capabilities: {
+      canResume: true,
+      canFocusWorkspace: true,
+      canFocusTerminal: true,
+      hasAutomations: true,
+      hasSessions: true,
+      hasCli: true
+    }
+  }
+
+  const host = mockHost({
+    requests: {
+      'monitor.getSnapshot': () => snapshot,
+      'monitor.focusTask': (input) => {
+        focusCalls.push(input as unknown as Record<string, unknown>)
+        return {
+          ok: true,
+          workspaceOpened: false,
+          terminalFocused: true,
+          switchedViaCli: true,
+          message: `已跳转到远端主机「${input.hostName}」的对话`
+        }
+      }
+    }
+  })
+
+  view = await mount(panel, { host })
+
+  // 1. Even with 0 working agents, 监控中 shows 各主机项目与最近对话 with remote idle chats + 0-chat remote projects
+  assert.ok(view.find({ text: '各主机项目与最近对话' }))
+  const b300Collapsible = view.find({ type: 'Collapsible', label: 'b300-lck（远端）' })
+  const localCollapsible = view.find({ type: 'Collapsible', label: '本机' })
+  assert.ok(b300Collapsible)
+  assert.ok(localCollapsible)
+  assert.equal(b300Collapsible.props.title, 'b300-lck（远端）')
+  assert.equal(b300Collapsible.props.description, '2 项目 · 1 对话')
+  assert.equal(b300Collapsible.props.defaultOpen, true)
+  assert.equal(localCollapsible.props.title, '本机')
+
+  // Verify remote devbox appears before local host in rendered tree
+  const renderedHostTitles: string[] = []
+  const collectHostTitles = (node: unknown): void => {
+    if (!node || typeof node !== 'object') return
+    const n = node as { type?: string; props?: { title?: string }; children?: unknown[] }
+    if (
+      n.type === 'Collapsible' &&
+      (n.props?.title === 'b300-lck（远端）' || n.props?.title === '本机')
+    ) {
+      renderedHostTitles.push(n.props.title)
+    }
+    if (Array.isArray(n.children)) {
+      for (const child of n.children) collectHostTitles(child)
+    }
+  }
+  collectHostTitles(view.tree())
+  assert.deepEqual(renderedHostTitles, ['b300-lck（远端）', '本机'])
+
+  assert.ok(view.find({ text: 'roboserve-noca-8700' }))
+  assert.ok(view.find({ text: '核对 B300 8772 部署与算法文档对齐' }))
+  assert.ok(view.find({ text: /推理时天然可以不重训直接把 ODE 步数改小到 4 步/ }))
+  assert.ok(view.find({ text: 'b300-develop' }))
+  assert.ok(view.find({ text: /~\/b300-develop · 暂无对话/ }))
+
+  // 2. Empty online host is compacted into a single line
+  assert.ok(view.find({ text: /在线空主机：baidu-infra-h800-00（0 项目 · 0 对话）/ }))
+
+  // 3. Single project with 10 chats shows first 6 directly and collapses remaining 4 into 展开其余 4 条
+  assert.ok(view.find({ text: '本机巡检历史对话 #1' }))
+  assert.ok(view.find({ text: '本机巡检历史对话 #6' }))
+  assert.equal(view.find({ text: '本机巡检历史对话 #7' }), null)
+  await view.toggle({ testId: 'mon-conv-more:local:ad-hoc:local:Bots' })
+  assert.ok(view.find({ text: '本机巡检历史对话 #7' }))
+  assert.ok(view.find({ text: '本机巡检历史对话 #10' }))
+
+  // 4. Jump-to-chat button works on remote idle conversation
+  await view.press({ testId: 'mon-conv-focus:env-b300:cli:env-b300:sess-noca-idle' })
+  assert.equal(focusCalls.length, 1)
+  assert.equal(focusCalls[0].hostName, 'b300-lck')
+  assert.equal(focusCalls[0].terminalHandle, 'orca_session_id:8821ea77')
+  assert.ok(view.find({ text: /已跳转到远端主机「b300-lck」的对话/ }))
+
+  // 5. Linked filtering: filter by remote host `b300-lck` -> hides local projects & chats
+  await view.select({ label: '按主机筛选' }, 'b300-lck')
+  assert.ok(view.find({ text: 'b300-develop' }))
+  assert.ok(view.find({ text: 'roboserve-noca-8700' }))
+  assert.equal(view.find({ text: 'global-agent-monitor' }), null)
+  assert.equal(view.find({ text: '本机巡检历史对话 #1' }), null)
+
+  // 6. Filter by 0-conversation remote project `b300-develop` -> shows only b300-develop
+  await view.select({ label: '按项目筛选' }, 'b300-develop')
+  assert.ok(view.find({ text: 'b300-develop' }))
+  assert.equal(view.find({ text: '核对 B300 8772 部署与算法文档对齐' }), null)
+
+  // 7. Reset host/project filters and search for remote project name
+  await view.select({ label: '按项目筛选' }, '__all__')
+  await view.select({ label: '按主机筛选' }, '__all__')
+  await view.type({ label: '搜索任务' }, 'b300-develop')
+  assert.ok(view.find({ text: 'b300-develop' }))
+  assert.equal(view.find({ text: '核对 B300 8772 部署与算法文档对齐' }), null)
+  assert.equal(view.find({ text: '本机巡检历史对话 #1' }), null)
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})

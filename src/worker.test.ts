@@ -1471,3 +1471,138 @@ test('v0.3 regression: deduplicates restarted dual-session working cards with sa
 
   await worker.deactivate()
 })
+
+test('v0.3.1: merges local and remote CLI repos into hostProjects & projects, preserving 0-conversation remote projects and multi-host ownership', async () => {
+  setOrcaCliCollectorOverride(
+    emptyCliCollector({
+      hosts: [
+        { id: 'local', name: '本机', isLocal: true, reachable: true, error: null, agentCount: 0, workingCount: 0, projectCount: 2 },
+        { id: 'env-b300', name: 'b300-lck', isLocal: false, reachable: true, error: null, agentCount: 1, workingCount: 0, projectCount: 2 },
+        { id: 'env-h800', name: 'h800-lck', isLocal: false, reachable: true, error: null, agentCount: 0, workingCount: 0, projectCount: 1 }
+      ],
+      repos: [
+        {
+          // Overlaps with local Host API proj-alpha by normalized path -> must deduplicate cleanly
+          repoId: 'proj-alpha',
+          displayName: 'Alpha Web',
+          path: '/Users/dev/code/alpha',
+          kind: 'git',
+          hostId: 'local',
+          hostLabel: '本机',
+          isRemote: false
+        },
+        {
+          repoId: 'repo-roboserve-local',
+          displayName: 'roboserve',
+          path: '/Users/dev/code/roboserve',
+          kind: 'folder',
+          hostId: 'local',
+          hostLabel: '本机',
+          isRemote: false
+        },
+        {
+          repoId: 'repo-b300-noca',
+          displayName: 'roboserve-noca-8700',
+          path: '/root/workspace/roboserve-noca-8700',
+          kind: 'folder',
+          hostId: 'env-b300',
+          hostLabel: 'b300-lck',
+          isRemote: true
+        },
+        {
+          // 0-conversation remote project!
+          repoId: 'repo-b300-dev',
+          displayName: 'b300-develop',
+          path: '/home/lichangkang/b300-develop',
+          kind: 'folder',
+          hostId: 'env-b300',
+          hostLabel: 'b300-lck',
+          isRemote: true
+        },
+        {
+          // Same displayName as local `roboserve` on another host -> both kept with multi-host hostNames!
+          repoId: 'repo-h800-roboserve',
+          displayName: 'roboserve',
+          path: '/home/lichangkang/roboserve',
+          kind: 'git',
+          hostId: 'env-h800',
+          hostLabel: 'h800-lck',
+          isRemote: true
+        }
+      ],
+      agents: [
+        {
+          key: 'cli:env-b300:sess-b300-idle',
+          hostId: 'env-b300',
+          hostName: 'b300-lck',
+          isRemote: true,
+          worktreeId: 'repo-b300-noca::/root/workspace/roboserve-noca-8700',
+          repoId: 'repo-b300-noca',
+          repoName: 'roboserve-noca-8700',
+          workspaceName: 'roboserve-noca-8700',
+          workspaceKind: 'worktree',
+          path: '/root/workspace/roboserve-noca-8700',
+          branch: null,
+          botName: null,
+          paneKey: 'structured-agent-session-8821ea77',
+          terminalId: null,
+          terminalHandle: 'orca_session_id:8821ea77',
+          sessionId: '8821ea77',
+          agent: 'antigravity',
+          title: '核对 B300 8772 部署与算法文档对齐',
+          taskTitle: null,
+          alternateTitles: ['核对 B300 8772 部署与算法文档对齐'],
+          state: 'idle',
+          outcome: 'success',
+          startedAt: NOW - 120_000,
+          updatedAt: NOW - 30_000,
+          unread: false,
+          lastAsked: '怎么training free的只跑4步去噪？',
+          lastSaid: '推理时可以直接将 ODE 步数改为 4 步。',
+          toolName: null,
+          toolInputSummary: null
+        }
+      ]
+    })
+  )
+
+  const host = createMultiProjectHost()
+  const worker = await mountWorker(main, { host })
+  const snapshot = await worker.request('monitor.getSnapshot', { forceRefresh: true })
+
+  // hostProjects contains local Host API (Alpha Web, Beta API) + local CLI (roboserve, deduped Alpha Web) + remote CLI (roboserve-noca-8700, b300-develop, h800 roboserve) = 6 entries
+  const hostProjects = snapshot.hostProjects ?? []
+  assert.equal(hostProjects.length, 6)
+  assert.equal(
+    hostProjects.filter((p) => p.hostId === 'local' && p.displayName === 'Alpha Web').length,
+    1
+  )
+
+  // Empty remote project b300-develop is retained in both hostProjects and projects
+  const b300Dev = snapshot.projects.find((p) => p.name === 'b300-develop')
+  assert.ok(b300Dev)
+  assert.equal(b300Dev.hostId, 'env-b300')
+  assert.equal(b300Dev.hostName, 'b300-lck')
+  assert.equal(b300Dev.isRemote, true)
+  assert.deepEqual(b300Dev.hostNames, ['b300-lck'])
+
+  // Shared project name `roboserve` records both hosts in hostNames
+  const roboserveProjects = snapshot.projects.filter((p) => p.name === 'roboserve')
+  assert.equal(roboserveProjects.length, 2)
+  assert.ok(roboserveProjects[0].hostNames?.includes('本机'))
+  assert.ok(roboserveProjects[0].hostNames?.includes('h800-lck'))
+
+  // HostStatus.projectCount accurately reflects merged project counts
+  assert.equal(snapshot.hosts.find((h) => h.name === '本机')?.projectCount, 3)
+  assert.equal(snapshot.hosts.find((h) => h.name === 'b300-lck')?.projectCount, 2)
+  assert.equal(snapshot.hosts.find((h) => h.name === 'h800-lck')?.projectCount, 1)
+
+  // Remote idle task binds to canonical remote projectId
+  const b300Task = snapshot.tasks.find((t) => t.sessionId === '8821ea77')
+  assert.ok(b300Task)
+  assert.equal(b300Task.projectId, 'env-b300:repo-b300-noca')
+  assert.equal(b300Task.projectName, 'roboserve-noca-8700')
+  assert.equal(b300Task.state, 'idle')
+
+  await worker.deactivate()
+})
