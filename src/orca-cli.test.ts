@@ -326,3 +326,150 @@ test('degrades cleanly when orca CLI binary is missing (ENOENT)', async () => {
   assert.equal(res.hosts.length, 1)
   assert.equal(res.hosts[0].isLocal, true)
 })
+
+test('showBotItem parses item show events, links, reports, question options, and chatHandle without --bot flag', async () => {
+  const seenArgs: string[][] = []
+  const executor: CliExecutor = async (_bin, args) => {
+    seenArgs.push([...args])
+    return {
+      exitCode: 0,
+      stderr: '',
+      stdout: JSON.stringify({
+        ok: true,
+        result: {
+          item: {
+            uid: 'uid-100',
+            number: 100,
+            owner: { botId: 'bot-1', name: 'Leeonn' },
+            title: '升级全局 Agent 总览 v0.3',
+            description: '- [x] 设计协议\n- [ ] 补齐测试',
+            doneMeans: '完成进度条与独立详情页并通过全量校验',
+            status: 'needs_you',
+            chat: {
+              id: '47cce41b-f94a-42da-9e66-2ab68a81691a',
+              kind: 'chat',
+              title: 'Compare Deepseek Harness And Orca'
+            },
+            question: {
+              text: '是否优先开放远程对话直达？',
+              options: ['方案 A：直接切远端对话', { label: '方案 B', description: '仅提示主机名' }]
+            },
+            links: [
+              {
+                kind: 'dispatch',
+                ref: 'ctx_87707614cd10',
+                title: '实现 v0.3.0',
+                state: 'completed',
+                agent: 'antigravity',
+                startedAt: NOW - 120_000,
+                settledAt: NOW - 5_000,
+                report: {
+                  subject: 'v0.3 实现完成',
+                  body: '包含任务卡进度条和独立详情页。'
+                }
+              },
+              {
+                kind: 'pr',
+                ref: 'org/repo#42',
+                pr: { url: 'https://github.com/org/repo/pull/42' }
+              }
+            ],
+            createdAt: NOW - 300_000,
+            updatedAt: NOW - 1_000
+          },
+          events: [
+            {
+              id: 'e1',
+              kind: 'made',
+              actor: { kind: 'bot', botId: 'bot-1' },
+              data: { title: '升级全局 Agent 总览 v0.3', status: 'planned' },
+              at: NOW - 300_000
+            },
+            {
+              id: 'e2',
+              kind: 'status',
+              actor: { kind: 'bot', botId: 'bot-1' },
+              data: { from: 'planned', to: 'in_progress' },
+              at: NOW - 200_000
+            },
+            {
+              id: 'e3',
+              kind: 'commented',
+              actor: { kind: 'bot', botId: 'bot-1' },
+              data: { text: '- [x] 设计协议\n- [x] 补齐测试' },
+              at: NOW - 10_000
+            }
+          ]
+        }
+      })
+    }
+  }
+
+  const collector = createOrcaCliCollector({ bin: '/mock/orca', executor })
+  const res = await collector.showBotItem!(100)
+
+  assert.deepEqual(seenArgs[0], ['bot', 'item', 'show', '100', '--json'])
+  assert.equal(res.ok, true)
+  assert.ok(res.detail)
+  assert.equal(res.detail.item.chatId, '47cce41b-f94a-42da-9e66-2ab68a81691a')
+  assert.equal(res.detail.item.chatHandle, 'orca_session_id:47cce41b-f94a-42da-9e66-2ab68a81691a')
+  assert.deepEqual(res.detail.questionOptions, [
+    '方案 A：直接切远端对话',
+    '方案 B — 仅提示主机名'
+  ])
+  assert.equal(res.detail.item.links[0].reportSubject, 'v0.3 实现完成')
+  assert.equal(res.detail.item.links[1].prUrl, 'https://github.com/org/repo/pull/42')
+  assert.equal(res.detail.events.length, 3)
+  assert.equal(res.detail.events[1].summary, '状态变更：待开始 → 进行中')
+})
+
+test('switchTerminal invokes local and remote orca terminal switch and translates stale handle errors', async () => {
+  const seenArgs: string[][] = []
+  const executor: CliExecutor = async (_bin, args) => {
+    seenArgs.push([...args])
+    if (args.includes('term_stale')) {
+      return {
+        exitCode: 1,
+        stderr: '',
+        stdout: JSON.stringify({
+          ok: false,
+          error: { code: 'terminal_handle_stale', message: 'terminal_handle_stale' }
+        })
+      }
+    }
+    return { exitCode: 0, stderr: '', stdout: JSON.stringify({ ok: true, result: { switched: true } }) }
+  }
+
+  const collector = createOrcaCliCollector({ bin: '/mock/orca', executor })
+
+  const localRes = await collector.switchTerminal!({
+    terminalHandle: 'orca_session_id:47cce41b-f94a-42da-9e66-2ab68a81691a'
+  })
+  assert.equal(localRes.ok, true)
+  assert.deepEqual(seenArgs[0], [
+    'terminal',
+    'switch',
+    '--terminal',
+    'orca_session_id:47cce41b-f94a-42da-9e66-2ab68a81691a',
+    '--json'
+  ])
+
+  const remoteRes = await collector.switchTerminal!({
+    terminalHandle: 'orca_session_id:a589c785-a3c0-42fa-b51b-82e0b3378a96',
+    environment: 'h800-lck'
+  })
+  assert.equal(remoteRes.ok, true)
+  assert.deepEqual(seenArgs[1], [
+    'terminal',
+    'switch',
+    '--environment',
+    'h800-lck',
+    '--terminal',
+    'orca_session_id:a589c785-a3c0-42fa-b51b-82e0b3378a96',
+    '--json'
+  ])
+
+  const staleRes = await collector.switchTerminal!({ terminalHandle: 'term_stale' })
+  assert.equal(staleRes.ok, false)
+  assert.match(staleRes.errorMessage ?? '', /句柄已失效/)
+})

@@ -6,7 +6,8 @@ import type {
   BotItem,
   BotItemLinkSummary,
   BotItemStatus,
-  HostStatus
+  HostStatus,
+  TaskDetailEvent
 } from './protocol'
 import {
   basenameFromPath,
@@ -56,6 +57,7 @@ export interface CliAgentEntry {
   botName: string | null
   paneKey: string | null
   terminalId: string | null
+  terminalHandle?: string | null
   sessionId: string | null
   agent: string | null
   title: string
@@ -72,6 +74,42 @@ export interface CliAgentEntry {
   toolInputSummary: string | null
 }
 
+export interface BotWorkEntry {
+  id: string
+  botName: string
+  dispatchId: string
+  title: string | null
+  agent: string | null
+  state: string | null
+  workspace: string | null
+  server: string | null
+  startedAt: number | null
+  sourceTitle: string | null
+}
+
+export interface BotItemShowDetail {
+  item: BotItem
+  fullDescription: string | null
+  fullDoneMeans: string | null
+  fullQuestion: string | null
+  questionOptions: string[]
+  fullWaitReason: string | null
+  fullCloseNote: string | null
+  events: TaskDetailEvent[]
+}
+
+export interface BotItemShowResult {
+  ok: boolean
+  detail?: BotItemShowDetail
+  error?: string
+}
+
+export interface SwitchTerminalResult {
+  ok: boolean
+  errorCode?: string
+  errorMessage?: string
+}
+
 export interface CliCollectResult {
   available: boolean
   degradedReason: string | null
@@ -79,10 +117,16 @@ export interface CliCollectResult {
   hosts: HostStatus[]
   agents: CliAgentEntry[]
   botItems: BotItem[]
+  botWorks?: BotWorkEntry[]
 }
 
 export interface OrcaCliCollector {
   collect(): Promise<CliCollectResult>
+  showBotItem?(id: string | number, options?: { timeoutMs?: number }): Promise<BotItemShowResult>
+  switchTerminal?(params: {
+    terminalHandle: string
+    environment?: string | null
+  }): Promise<SwitchTerminalResult>
 }
 
 export interface OrcaCliCollectorOptions {
@@ -221,19 +265,56 @@ function asNumber(val: unknown): number | null {
   return typeof val === 'number' && Number.isFinite(val) ? val : null
 }
 
-function extractTextSummary(val: unknown, maxLen: number): string | null {
+function asRecord(val: unknown): Record<string, unknown> | null {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return null
+  return val as Record<string, unknown>
+}
+
+function extractFullText(val: unknown): string | null {
   if (typeof val === 'string') {
-    const cleaned = truncateText(redactText(val), maxLen)
+    const cleaned = redactText(val).trim()
     return cleaned.length > 0 ? cleaned : null
   }
-  if (val && typeof val === 'object' && !Array.isArray(val)) {
-    const obj = val as Record<string, unknown>
-    for (const key of ['text', 'question', 'prompt', 'summary', 'reason', 'message', 'label', 'title']) {
+  const obj = asRecord(val)
+  if (obj) {
+    for (const key of ['text', 'question', 'prompt', 'summary', 'reason', 'message', 'label', 'title', 'note']) {
       const str = asString(obj[key])
-      if (str) return truncateText(redactText(str), maxLen)
+      if (str) return redactText(str)
     }
   }
   return null
+}
+
+function extractTextSummary(val: unknown, maxLen: number): string | null {
+  const full = extractFullText(val)
+  if (!full) return null
+  const truncated = truncateText(full, maxLen)
+  return truncated.length > 0 ? truncated : null
+}
+
+function extractQuestionOptions(val: unknown): string[] {
+  const obj = asRecord(val)
+  if (!obj) return []
+  const rawOptions = Array.isArray(obj.options)
+    ? obj.options
+    : Array.isArray(obj.choices)
+      ? obj.choices
+      : []
+  const out: string[] = []
+  for (const raw of rawOptions) {
+    if (typeof raw === 'string' && raw.trim()) {
+      out.push(redactText(raw.trim()))
+      continue
+    }
+    const optObj = asRecord(raw)
+    if (!optObj) continue
+    const label = asString(optObj.label) ?? asString(optObj.text) ?? asString(optObj.title) ?? asString(optObj.value)
+    const desc = asString(optObj.description)
+    if (label) {
+      out.push(redactText(desc ? `${label} — ${desc}` : label))
+    }
+  }
+  return out
 }
 
 function extractToolInputSummary(toolInput: unknown): string | null {
@@ -266,7 +347,7 @@ function parseOutcome(val: unknown): AgentOutcome | null {
   }
 }
 
-function normalizeBotItemStatus(raw: unknown): BotItemStatus {
+export function normalizeBotItemStatus(raw: unknown): BotItemStatus {
   const value = typeof raw === 'string' ? raw.trim().toLowerCase().replace(/[\s-]+/g, '_') : ''
   switch (value) {
     case 'needs_you':
@@ -286,6 +367,303 @@ function normalizeBotItemStatus(raw: unknown): BotItemStatus {
     default:
       return 'planned'
   }
+}
+
+function statusDisplayLabel(raw: string | null): string {
+  if (!raw) return '未知'
+  switch (normalizeBotItemStatus(raw)) {
+    case 'needs_you':
+      return '等你决策'
+    case 'in_progress':
+      return '进行中'
+    case 'waiting':
+      return '外部等待'
+    case 'planned':
+      return '待开始'
+    case 'done':
+      return '已结项'
+    case 'cancelled':
+      return '已取消'
+  }
+}
+
+function formatChatHandle(chatId: string | null): string | null {
+  if (!chatId) return null
+  if (chatId.startsWith('orca_session_id:')) return chatId
+  return `orca_session_id:${chatId}`
+}
+
+function parseBotItemObject(
+  obj: Record<string, unknown>,
+  fallbackBotId: string | null,
+  fallbackBotName: string,
+  now: number
+): {
+  item: BotItem
+  fullDescription: string | null
+  fullDoneMeans: string | null
+  fullQuestion: string | null
+  questionOptions: string[]
+  fullWaitReason: string | null
+  fullCloseNote: string | null
+} | null {
+  const uid = asString(obj.uid) ?? asString(obj.id)
+  const title = asString(obj.title)
+  if (!uid || !title) return null
+
+  const owner = asRecord(obj.owner)
+  const chat = asRecord(obj.chat)
+  const chatId = asString(chat?.id)
+  const chatKind = asString(chat?.kind)
+  const chatTitle = asString(chat?.title)
+
+  const rawLinks = Array.isArray(obj.links) ? obj.links : []
+  const links: BotItemLinkSummary[] = []
+  let dispatchCount = 0
+  let activeDispatchCount = 0
+
+  for (const rawLink of rawLinks) {
+    const linkObj = asRecord(rawLink)
+    if (!linkObj) continue
+    const kind = asString(linkObj.kind) ?? 'link'
+    const ref = asString(linkObj.ref) ?? ''
+    const linkState = asString(linkObj.state)
+    const linkTitle = asString(linkObj.title) ?? asString(linkObj.name)
+    const linkAgent = asString(linkObj.agent)
+    const reportObj = asRecord(linkObj.report)
+    const prObj = asRecord(linkObj.pr)
+    const prUrl =
+      asString(prObj?.url) ??
+      asString(prObj?.htmlUrl) ??
+      asString(prObj?.html_url) ??
+      (typeof linkObj.pr === 'string' ? asString(linkObj.pr) : null)
+    const url = asString(linkObj.url) ?? (ref.startsWith('http://') || ref.startsWith('https://') ? ref : null)
+
+    links.push({
+      kind,
+      ref,
+      latest: asString(linkObj.latest),
+      title: linkTitle ? truncateText(linkTitle, 100) : null,
+      state: linkState,
+      agent: linkAgent,
+      host: asString(linkObj.host),
+      startedAt: asNumber(linkObj.startedAt),
+      settledAt: asNumber(linkObj.settledAt),
+      reportSubject: extractTextSummary(reportObj?.subject, 160),
+      reportBody: extractFullText(reportObj?.body),
+      reason: extractTextSummary(linkObj.reason, 160),
+      prUrl,
+      url,
+      active: typeof linkObj.active === 'boolean' ? linkObj.active : null,
+      wakesAt: asNumber(linkObj.wakesAt)
+    })
+
+    if (kind === 'dispatch' || kind === 'worker') {
+      dispatchCount += 1
+      if (
+        linkState === 'working' ||
+        linkState === 'running' ||
+        linkState === 'active' ||
+        linkState === 'ready' ||
+        linkState === 'queued'
+      ) {
+        activeDispatchCount += 1
+      }
+    }
+  }
+
+  const fullDescription = extractFullText(obj.description)
+  const fullDoneMeans = extractFullText(obj.doneMeans)
+  const fullQuestion = extractFullText(obj.question)
+  const questionOptions = extractQuestionOptions(obj.question)
+  const fullWaitReason = extractFullText(obj.wait)
+  const fullCloseNote = extractFullText(obj.closeNote)
+
+  const updatedAt =
+    asNumber(obj.updatedAt) ?? asNumber(obj.lastActivityAt) ?? asNumber(obj.createdAt) ?? now
+
+  const item: BotItem = {
+    uid,
+    number: asNumber(obj.number),
+    botId: asString(owner?.botId) ?? fallbackBotId,
+    botName: asString(owner?.name) ?? fallbackBotName,
+    title: truncateText(title, 120),
+    status: normalizeBotItemStatus(obj.status),
+    description: fullDescription ? truncateText(fullDescription, 200) : null,
+    doneMeans: fullDoneMeans ? truncateText(fullDoneMeans, 160) : null,
+    question: fullQuestion ? truncateText(fullQuestion, 160) : null,
+    questionOptions,
+    waitReason: fullWaitReason ? truncateText(fullWaitReason, 120) : null,
+    closeNote: fullCloseNote ? truncateText(fullCloseNote, 160) : null,
+    chatId,
+    chatKind,
+    chatHandle: formatChatHandle(chatId),
+    chatTitle,
+    dispatchCount,
+    activeDispatchCount,
+    links,
+    updatedAt,
+    createdAt: asNumber(obj.createdAt),
+    closedAt: asNumber(obj.closedAt)
+  }
+
+  return {
+    item,
+    fullDescription,
+    fullDoneMeans,
+    fullQuestion,
+    questionOptions,
+    fullWaitReason,
+    fullCloseNote
+  }
+}
+
+function parseBotItemEvents(rawEvents: unknown, fallbackBotName: string): TaskDetailEvent[] {
+  if (!Array.isArray(rawEvents)) return []
+  const events: TaskDetailEvent[] = []
+
+  rawEvents.forEach((rawEv, idx) => {
+    const ev = asRecord(rawEv)
+    if (!ev) return
+    const id = asString(ev.id) ?? `ev-${idx}`
+    const kind = asString(ev.kind) ?? 'event'
+    const actor = asRecord(ev.actor)
+    const data = asRecord(ev.data)
+    const at = asNumber(ev.at) ?? Date.now()
+
+    const actorKind = asString(actor?.kind)
+    let actorName = asString(actor?.name)
+    if (!actorName) {
+      if (actorKind === 'orca') actorName = 'Orca 系统'
+      else if (actorKind === 'user' || actorKind === 'owner' || actorKind === 'human') actorName = '主人'
+      else if (actorKind === 'bot') actorName = fallbackBotName
+      else actorName = actorKind
+    }
+
+    let summary = ''
+    let body: string | null = null
+    let fromStatus: string | null = null
+    let toStatus: string | null = null
+
+    switch (kind) {
+      case 'made':
+        summary = '创建任务卡'
+        body = extractFullText(data?.description) ?? extractFullText(data?.doneMeans)
+        break
+      case 'status': {
+        fromStatus = asString(data?.from)
+        toStatus = asString(data?.to)
+        summary = `状态变更：${statusDisplayLabel(fromStatus)} → ${statusDisplayLabel(toStatus)}`
+        body = extractFullText(data?.note) ?? extractFullText(data?.reason)
+        break
+      }
+      case 'commented':
+        summary = '进展备注'
+        body = extractFullText(data?.text) ?? extractFullText(data?.body) ?? extractFullText(data?.comment)
+        break
+      case 'linked': {
+        const rawLinks = Array.isArray(data?.links)
+          ? data.links.filter((l): l is string => typeof l === 'string' && l.trim().length > 0)
+          : []
+        summary = rawLinks.length > 0 ? `关联对象：${rawLinks.join('、')}` : '新增关联对象'
+        break
+      }
+      case 'unlinked': {
+        const rawLinks = Array.isArray(data?.links)
+          ? data.links.filter((l): l is string => typeof l === 'string' && l.trim().length > 0)
+          : []
+        summary = rawLinks.length > 0 ? `解除关联：${rawLinks.join('、')}` : '解除关联对象'
+        break
+      }
+      case 'asked':
+      case 'question':
+        summary = '发起决策确认'
+        body = extractFullText(data?.question) ?? extractFullText(data?.text)
+        break
+      case 'answered':
+        summary = '收到决策回复'
+        body = extractFullText(data?.answer) ?? extractFullText(data?.text)
+        break
+      case 'closed':
+        summary = '任务结项'
+        body = extractFullText(data?.closeNote) ?? extractFullText(data?.note) ?? extractFullText(data?.text)
+        break
+      case 'reopened':
+        summary = '重新打开任务'
+        body = extractFullText(data?.note) ?? extractFullText(data?.text)
+        break
+      case 'edited':
+      case 'updated':
+        summary = '更新任务信息'
+        body = extractFullText(data?.note) ?? extractFullText(data?.text)
+        break
+      default:
+        summary = `事件：${kind}`
+        body = extractFullText(data?.text) ?? extractFullText(data?.note) ?? extractFullText(data?.message)
+        break
+    }
+
+    events.push({
+      id,
+      kind,
+      actorKind,
+      actorName,
+      summary,
+      body,
+      fromStatus,
+      toStatus,
+      at
+    })
+  })
+
+  return events
+}
+
+export function parseBotItemShowResult(
+  result: Record<string, unknown>,
+  fallbackBotName = 'Bot',
+  now = Date.now()
+): BotItemShowDetail | null {
+  const rawItem = asRecord(result.item) ?? (asString(result.uid) ? result : null)
+  if (!rawItem) return null
+  const parsed = parseBotItemObject(rawItem, null, fallbackBotName, now)
+  if (!parsed) return null
+  const events = parseBotItemEvents(result.events, parsed.item.botName)
+  return {
+    ...parsed,
+    events
+  }
+}
+
+function parseBotWorkListResult(
+  result: Record<string, unknown>,
+  fallbackBotName: string
+): BotWorkEntry[] {
+  const botName = asString(result.botName) ?? fallbackBotName
+  const rawItems = Array.isArray(result.items) ? result.items : []
+  const works: BotWorkEntry[] = []
+
+  for (const raw of rawItems) {
+    const obj = asRecord(raw)
+    if (!obj) continue
+    const dispatchId = asString(obj.dispatchId)
+    if (!dispatchId) continue
+    const sourceObj = asRecord(obj.source)
+    works.push({
+      id: asString(obj.id) ?? dispatchId,
+      botName,
+      dispatchId,
+      title: asString(obj.title),
+      agent: asString(obj.agent),
+      state: asString(obj.state),
+      workspace: asString(obj.workspace),
+      server: asString(obj.server),
+      startedAt: asNumber(obj.startedAt),
+      sourceTitle: asString(sourceObj?.title)
+    })
+  }
+
+  return works
 }
 
 function parseWorktreePsResult(
@@ -323,14 +701,8 @@ function parseWorktreePsResult(
     agents.forEach((rawAgent, index) => {
       if (!rawAgent || typeof rawAgent !== 'object' || Array.isArray(rawAgent)) return
       const agentObj = rawAgent as Record<string, unknown>
-      const mainAgent =
-        agentObj.mainAgent && typeof agentObj.mainAgent === 'object' && !Array.isArray(agentObj.mainAgent)
-          ? (agentObj.mainAgent as Record<string, unknown>)
-          : null
-      const activity =
-        agentObj.activity && typeof agentObj.activity === 'object' && !Array.isArray(agentObj.activity)
-          ? (agentObj.activity as Record<string, unknown>)
-          : null
+      const mainAgent = asRecord(agentObj.mainAgent)
+      const activity = asRecord(agentObj.activity)
 
       const rawState = asString(agentObj.state) ?? asString(mainAgent?.state) ?? 'done'
       const state = mapRawAgentState(rawState)
@@ -345,6 +717,10 @@ function parseWorktreePsResult(
       const terminalId =
         asString(agentObj.terminalId) ??
         (address?.startsWith('term_') ? address : null)
+      const terminalHandle =
+        address ??
+        terminalId ??
+        (orcaSessionId ? `orca_session_id:${orcaSessionId}` : null)
 
       const agentType = asString(agentObj.agentType) ?? asString(agentObj.agent)
       const taskTitle = asString(agentObj.taskTitle)
@@ -410,6 +786,7 @@ function parseWorktreePsResult(
         botName,
         paneKey,
         terminalId,
+        terminalHandle,
         sessionId: orcaSessionId,
         agent: agentType,
         title,
@@ -438,75 +815,12 @@ function parseBotItemsResult(result: Record<string, unknown>, fallbackBotName: s
   const items: BotItem[] = []
 
   for (const raw of rawItems) {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
-    const obj = raw as Record<string, unknown>
-    const uid = asString(obj.uid) ?? asString(obj.id)
-    const title = asString(obj.title)
-    if (!uid || !title) continue
-
-    const owner =
-      obj.owner && typeof obj.owner === 'object' && !Array.isArray(obj.owner)
-        ? (obj.owner as Record<string, unknown>)
-        : null
-    const chat =
-      obj.chat && typeof obj.chat === 'object' && !Array.isArray(obj.chat)
-        ? (obj.chat as Record<string, unknown>)
-        : null
-
-    const rawLinks = Array.isArray(obj.links) ? obj.links : []
-    const links: BotItemLinkSummary[] = []
-    let dispatchCount = 0
-    let activeDispatchCount = 0
-
-    for (const rawLink of rawLinks) {
-      if (!rawLink || typeof rawLink !== 'object' || Array.isArray(rawLink)) continue
-      const linkObj = rawLink as Record<string, unknown>
-      const kind = asString(linkObj.kind) ?? 'link'
-      const ref = asString(linkObj.ref) ?? ''
-      const linkState = asString(linkObj.state)
-      const linkTitle = asString(linkObj.title) ?? asString(linkObj.name)
-      const linkAgent = asString(linkObj.agent)
-      links.push({
-        kind,
-        ref,
-        title: linkTitle ? truncateText(linkTitle, 80) : null,
-        state: linkState,
-        agent: linkAgent
-      })
-      if (kind === 'dispatch' || kind === 'worker') {
-        dispatchCount += 1
-        if (
-          linkState === 'working' ||
-          linkState === 'running' ||
-          linkState === 'active' ||
-          linkState === 'queued'
-        ) {
-          activeDispatchCount += 1
-        }
-      }
+    const obj = asRecord(raw)
+    if (!obj) continue
+    const parsed = parseBotItemObject(obj, botId, botName, now)
+    if (parsed) {
+      items.push(parsed.item)
     }
-
-    const updatedAt =
-      asNumber(obj.updatedAt) ?? asNumber(obj.lastActivityAt) ?? asNumber(obj.createdAt) ?? now
-
-    items.push({
-      uid,
-      number: asNumber(obj.number),
-      botId: asString(owner?.botId) ?? botId,
-      botName: asString(owner?.name) ?? botName,
-      title: truncateText(title, 120),
-      status: normalizeBotItemStatus(obj.status),
-      doneMeans: extractTextSummary(obj.doneMeans, 160),
-      question: extractTextSummary(obj.question, 160),
-      waitReason: extractTextSummary(obj.wait, 120),
-      chatTitle: asString(chat?.title),
-      dispatchCount,
-      activeDispatchCount,
-      links,
-      updatedAt,
-      createdAt: asNumber(obj.createdAt),
-      closedAt: asNumber(obj.closedAt)
-    })
   }
 
   return items
@@ -517,9 +831,11 @@ function summarizeCliError(res: CliExecResult, parsed: ParsedEnvelope | null): s
   if (res.notFound) return '未找到 orca CLI'
   if (parsed && !parsed.ok) {
     if (parsed.errorCode === 'remote_runtime_unavailable') return '远端离线或不可达'
-    return truncateText(parsed.errorMessage ?? '远端不可达', 60)
+    if (parsed.errorCode === 'terminal_handle_stale') return '对应对话句柄已失效，请刷新后重试'
+    if (parsed.errorCode === 'not_found') return '未找到目标条目'
+    return truncateText(parsed.errorMessage ?? '远端不可达', 80)
   }
-  if (res.stderr.trim()) return truncateText(res.stderr.trim(), 60)
+  if (res.stderr.trim()) return truncateText(res.stderr.trim(), 80)
   return '远端离线或不可达'
 }
 
@@ -530,11 +846,15 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
   const remoteLimit = options.remoteWorktreeLimit ?? 20
   const closedBotItemLimit = options.closedBotItemLimit ?? 5
 
+  const resolveBin = (): string =>
+    options.bin ?? resolveOrcaCliBinary(options.env, options.existsSync)
+
   const runJson = async (
     bin: string,
-    args: readonly string[]
+    args: readonly string[],
+    customTimeoutMs?: number
   ): Promise<{ raw: CliExecResult; parsed: ParsedEnvelope | null }> => {
-    const raw = await executor(bin, args, { timeoutMs })
+    const raw = await executor(bin, args, { timeoutMs: customTimeoutMs ?? timeoutMs })
     const parsed = parseOrcaJsonEnvelope(raw.stdout)
     return { raw, parsed }
   }
@@ -542,7 +862,7 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
   return {
     async collect(): Promise<CliCollectResult> {
       const collectedAt = Date.now()
-      const bin = options.bin ?? resolveOrcaCliBinary(options.env, options.existsSync)
+      const bin = resolveBin()
 
       // Phase 1: fetch paired environments, local worktrees, and bot list concurrently
       const [envCall, localPsCall, botListCall] = await Promise.all([
@@ -576,7 +896,8 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
             }
           ],
           agents: [],
-          botItems: []
+          botItems: [],
+          botWorks: []
         }
       }
 
@@ -645,7 +966,7 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
         }
       }
 
-      // Phase 2: fetch all remote environments & all bots' items concurrently with independent fault isolation
+      // Phase 2: fetch all remote environments & all bots' items + work lists concurrently with independent fault isolation
       const remotePromises = remoteEnvs.map(async (env) => {
         const res = await runJson(bin, [
           'worktree',
@@ -690,8 +1011,7 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
       })
 
       const botPromises = bots.map(async (bot) => {
-        // Fetch all open items first, plus a small window of recently closed items
-        const [openRes, closedRes] = await Promise.all([
+        const [openRes, closedRes, workRes] = await Promise.all([
           runJson(bin, ['bot', 'item', 'list', '--bot', bot.name, '--json']),
           closedBotItemLimit > 0
             ? runJson(bin, [
@@ -706,7 +1026,8 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
                 String(closedBotItemLimit),
                 '--json'
               ])
-            : Promise.resolve({ raw: { stdout: '', stderr: '', exitCode: 0 }, parsed: null })
+            : Promise.resolve({ raw: { stdout: '', stderr: '', exitCode: 0 }, parsed: null }),
+          runJson(bin, ['bot', 'work', 'list', '--bot', bot.name, '--json'])
         ])
 
         const byUid = new Map<string, BotItem>()
@@ -720,7 +1041,16 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
             byUid.set(item.uid, item)
           }
         }
-        return Array.from(byUid.values())
+
+        const works =
+          workRes.parsed?.ok && workRes.parsed.result
+            ? parseBotWorkListResult(workRes.parsed.result, bot.name)
+            : []
+
+        return {
+          items: Array.from(byUid.values()),
+          works
+        }
       })
 
       const [remoteResults, botResults] = await Promise.all([
@@ -734,10 +1064,12 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
       }
 
       const botItemsMap = new Map<string, BotItem>()
-      for (const list of botResults) {
-        for (const item of list) {
+      const botWorks: BotWorkEntry[] = []
+      for (const res of botResults) {
+        for (const item of res.items) {
           botItemsMap.set(item.uid, item)
         }
+        botWorks.push(...res.works)
       }
       const botItems = Array.from(botItemsMap.values()).sort(compareBotItems)
 
@@ -747,7 +1079,59 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
         collectedAt,
         hosts,
         agents,
-        botItems
+        botItems,
+        botWorks
+      }
+    },
+
+    async showBotItem(
+      id: string | number,
+      callOptions?: { timeoutMs?: number }
+    ): Promise<BotItemShowResult> {
+      const bin = resolveBin()
+      const res = await runJson(bin, ['bot', 'item', 'show', String(id), '--json'], callOptions?.timeoutMs)
+      if (!res.parsed?.ok || !res.parsed.result) {
+        return {
+          ok: false,
+          error: summarizeCliError(res.raw, res.parsed)
+        }
+      }
+      const detail = parseBotItemShowResult(res.parsed.result, 'Bot', Date.now())
+      if (!detail) {
+        return {
+          ok: false,
+          error: '任务详情数据格式异常'
+        }
+      }
+      return {
+        ok: true,
+        detail
+      }
+    },
+
+    async switchTerminal(params: {
+      terminalHandle: string
+      environment?: string | null
+    }): Promise<SwitchTerminalResult> {
+      const handle = params.terminalHandle.trim()
+      if (!handle) {
+        return { ok: false, errorCode: 'invalid_argument', errorMessage: '缺少对话或终端句柄' }
+      }
+      const bin = resolveBin()
+      const args = ['terminal', 'switch']
+      if (params.environment && params.environment !== 'local') {
+        args.push('--environment', params.environment)
+      }
+      args.push('--terminal', handle, '--json')
+
+      const res = await runJson(bin, args)
+      if (res.parsed?.ok) {
+        return { ok: true }
+      }
+      return {
+        ok: false,
+        errorCode: res.parsed?.errorCode,
+        errorMessage: summarizeCliError(res.raw, res.parsed)
       }
     }
   }

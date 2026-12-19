@@ -1,4 +1,4 @@
-// Panel <-> worker typed contract for global-agent-monitor v0.2.0.
+// Panel <-> worker typed contract for global-agent-monitor v0.3.0.
 
 /** Raw state emitted by Orca Host API (`agents.list` / `agent.status.changed`). */
 export type RawHostAgentState = 'working' | 'blocked' | 'waiting' | 'done'
@@ -57,12 +57,41 @@ export type BotItemStatus =
   | 'done'
   | 'cancelled'
 
+export type BotProgressMode = 'steps' | 'phase' | 'indeterminate' | 'cancelled'
+export type BotProgressSource = 'agent-todo' | 'item-checklist' | 'dispatches' | 'phase'
+
+export interface BotItemProgress {
+  mode: BotProgressMode
+  source: BotProgressSource
+  sourceLabel: string
+  /** 0-100 when determinate ('steps' | 'phase'); null for indeterminate or cancelled. */
+  percent: number | null
+  completedCount: number
+  totalCount: number
+  label: string
+  summary: string
+  currentStepTitle: string | null
+  steps: TaskStepItem[]
+  updatedAt: number | null
+}
+
 export interface BotItemLinkSummary {
   kind: string
   ref: string
+  latest?: string | null
   title: string | null
   state: string | null
   agent: string | null
+  host?: string | null
+  startedAt?: number | null
+  settledAt?: number | null
+  reportSubject?: string | null
+  reportBody?: string | null
+  reason?: string | null
+  prUrl?: string | null
+  url?: string | null
+  active?: boolean | null
+  wakesAt?: number | null
 }
 
 export interface BotItem {
@@ -72,16 +101,78 @@ export interface BotItem {
   botName: string
   title: string
   status: BotItemStatus
+  description?: string | null
   doneMeans: string | null
   question: string | null
+  questionOptions?: string[]
   waitReason: string | null
+  closeNote?: string | null
+  chatId?: string | null
+  chatKind?: string | null
+  chatHandle?: string | null
   chatTitle: string | null
+  workspaceId?: string | null
+  workspaceName?: string | null
+  workspaceHostId?: string | null
+  workspaceHostName?: string | null
+  workspaceIsRemote?: boolean
+  workspacePath?: string | null
+  workspaceTerminalHandle?: string | null
   dispatchCount: number
   activeDispatchCount: number
   links: BotItemLinkSummary[]
+  progress?: BotItemProgress
   updatedAt: number
   createdAt: number | null
   closedAt: number | null
+}
+
+export interface TaskDetailEvent {
+  id: string
+  kind: string
+  actorKind: string | null
+  actorName: string | null
+  summary: string
+  body: string | null
+  fromStatus?: string | null
+  toStatus?: string | null
+  at: number
+}
+
+export interface LinkedAgentInfo {
+  id: string
+  title: string
+  agent: string | null
+  state: AgentState
+  hostId: string
+  hostName: string
+  isRemote: boolean
+  workspaceId: string | null
+  workspaceName: string
+  terminalId: string | null
+  terminalHandle: string | null
+  sessionId: string | null
+  canFocus: boolean
+  latestTool: TaskToolPreview | null
+  progress: TaskProgress | null
+  updatedAt: number
+}
+
+export interface TaskDetailPayload {
+  ok: boolean
+  error?: string
+  fromCache: boolean
+  fetchedAt: number
+  item: BotItem
+  fullDescription: string | null
+  fullDoneMeans: string | null
+  fullQuestion: string | null
+  questionOptions: string[]
+  fullWaitReason: string | null
+  fullCloseNote: string | null
+  events: TaskDetailEvent[]
+  linkedAgents: LinkedAgentInfo[]
+  recentTools: ToolActivityItem[]
 }
 
 export interface HostStatus {
@@ -159,6 +250,7 @@ export interface AgentTaskItem {
   isRemote: boolean
   botName: string | null
   terminalId: string | null
+  terminalHandle?: string | null
   terminalTitle: string | null
   paneKey: string | null
   sessionId: string | null
@@ -266,18 +358,32 @@ declare module 'orca' {
       input?: { forceRefresh?: boolean }
       output: MonitorSnapshot
     }
+    'monitor.getTaskDetail': {
+      input: {
+        botName: string
+        number?: number | null
+        uid?: string | null
+        forceRefresh?: boolean
+      }
+      output: TaskDetailPayload
+    }
     'monitor.focusTask': {
       input: {
         workspaceId?: string | null
         terminalId?: string | null
+        terminalHandle?: string | null
+        sessionId?: string | null
+        hostId?: string | null
         hostName?: string | null
         workspaceName?: string | null
         isRemote?: boolean
+        preferWorkspace?: boolean
       }
       output: {
         ok: boolean
         workspaceOpened: boolean
         terminalFocused: boolean
+        switchedViaCli?: boolean
         message?: string
       }
     }

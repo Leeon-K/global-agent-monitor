@@ -1,9 +1,12 @@
 import type { Disposable, HostCallError, OrcaWorkerApi } from 'orca/worker'
 import {
   getActiveOrcaCliCollector,
+  type BotItemShowDetail,
+  type BotWorkEntry,
   type CliAgentEntry
 } from './orca-cli'
 import {
+  computeBotItemProgress,
   createEmptyToolBreakdown,
   createIncrementalTaskState,
   parseProgressFromToolCall,
@@ -17,9 +20,12 @@ import type {
   AutomationItem,
   BotItem,
   HostStatus,
+  LinkedAgentInfo,
   MonitorCounts,
   MonitorSnapshot,
   ProjectSummary,
+  TaskDetailEvent,
+  TaskDetailPayload,
   TaskProgress,
   TaskToolPreview,
   ToolActivityItem,
@@ -41,6 +47,7 @@ import {
   normalizePathForMatch,
   normalizeSessionId,
   normalizeTerminalId,
+  normalizeTitleForMatch,
   shortenPath,
   STALL_THRESHOLD_MS,
   summarizeToolPayload,
@@ -54,6 +61,27 @@ const MAX_QUERIED_WORKSPACES = 24
 const MAX_HISTORY_SESSIONS = 25
 const QUERY_BATCH_SIZE = 6
 const CLI_REFRESH_INTERVAL_MS = 18_000
+const TASK_DETAIL_CACHE_TTL_MS = 15_000
+const MAX_PREFETCH_BOT_ITEMS = 6
+const PREFETCH_CONCURRENCY = 3
+const PREFETCH_TIMEOUT_MS = 3_000
+const RECENT_PROGRESS_TTL_MS = 30 * 60 * 1000
+
+interface CachedAgentProgress {
+  progress: TaskProgress
+  terminalId: string | null
+  workspaceId: string | null
+  agent: string | null
+  sessionId: string | null
+  title: string | null
+  botName: string | null
+  updatedAt: number
+}
+
+interface CachedTaskDetail {
+  detail: BotItemShowDetail
+  fetchedAt: number
+}
 
 interface LiveAgentRecord {
   key: string
@@ -159,6 +187,147 @@ function buildTargetKeys(
   return keys
 }
 
+function formatSessionHandle(sessionId: string | null | undefined): string | null {
+  if (!sessionId) return null
+  const trimmed = sessionId.trim()
+  if (!trimmed) return null
+  if (trimmed.startsWith('orca_session_id:') || trimmed.startsWith('term_')) return trimmed
+  return `orca_session_id:${trimmed}`
+}
+
+function isGenericSessionTitle(title: string | null | undefined): boolean {
+  const norm = normalizeTitleForMatch(title)
+  if (!norm) return true
+  if (norm === '未命名 agent 会话') return true
+  if (norm.endsWith(' 会话') || norm.endsWith(' agent') || norm.endsWith(' 任务会话')) {
+    return norm.length <= 24
+  }
+  return false
+}
+
+function workingTaskScore(task: AgentTaskItem): number {
+  let score = 0
+  if (task.latestTool?.status === 'running') score += 100
+  else if (task.latestTool) score += 40
+  if (task.progress) score += 50
+  if (task.unread) score += 20
+  if (task.source === 'agent') score += 15
+  else if (task.source === 'cli') score += 10
+  if (task.terminalId) score += 5
+  return score
+}
+
+function maxNullableNumber(a: number | null, b: number | null): number | null {
+  if (a === null) return b
+  if (b === null) return a
+  return Math.max(a, b)
+}
+
+/**
+ * Gently fuse duplicate `working` cards for the same restarted conversation
+ * (same hostId + same normalized workspace path / workspaceId + same agent + same non-empty non-generic title,
+ * even when Orca assigned a new sessionId after reconnect/restart).
+ */
+function deduplicateWorkingTasks(
+  tasks: AgentTaskItem[],
+  workspaces: Map<string, WorkspaceSummary>
+): AgentTaskItem[] {
+  const result: AgentTaskItem[] = []
+
+  const getNormPath = (task: AgentTaskItem): string | null => {
+    if (task.workspaceId) {
+      const ws = workspaces.get(task.workspaceId)
+      if (ws?.path) return normalizePathForMatch(ws.path)
+    }
+    return normalizePathForMatch(task.pathShort)
+  }
+
+  const sameWorkspace = (a: AgentTaskItem, b: AgentTaskItem): boolean => {
+    if (a.workspaceId && b.workspaceId && a.workspaceId === b.workspaceId) return true
+    const pa = getNormPath(a)
+    const pb = getNormPath(b)
+    if (pa && pb && pa === pb) return true
+    return false
+  }
+
+  const sameAgent = (a: string | null, b: string | null): boolean => {
+    if (!a || !b) return false
+    return a.trim().toLowerCase() === b.trim().toLowerCase()
+  }
+
+  const mergePair = (primary: AgentTaskItem, secondary: AgentTaskItem): AgentTaskItem => {
+    const updatedAt = Math.max(primary.updatedAt, secondary.updatedAt)
+    const lastEventAt = maxNullableNumber(primary.lastEventAt, secondary.lastEventAt)
+    return {
+      ...primary,
+      workspaceId: primary.workspaceId ?? secondary.workspaceId,
+      terminalId: primary.terminalId ?? secondary.terminalId,
+      terminalHandle: primary.terminalHandle ?? secondary.terminalHandle ?? null,
+      terminalTitle: primary.terminalTitle ?? secondary.terminalTitle,
+      paneKey: primary.paneKey ?? secondary.paneKey,
+      sessionId: primary.sessionId ?? secondary.sessionId,
+      botName: primary.botName ?? secondary.botName,
+      branch: primary.branch ?? secondary.branch,
+      taskTitle: primary.taskTitle ?? secondary.taskTitle,
+      startedAt:
+        primary.startedAt !== null && secondary.startedAt !== null
+          ? Math.min(primary.startedAt, secondary.startedAt)
+          : (primary.startedAt ?? secondary.startedAt),
+      updatedAt,
+      lastEventAt,
+      silentMs:
+        primary.silentMs !== null && secondary.silentMs !== null
+          ? Math.min(primary.silentMs, secondary.silentMs)
+          : (primary.silentMs ?? secondary.silentMs),
+      stalled: primary.stalled && secondary.stalled,
+      focused: primary.focused || secondary.focused,
+      unread: primary.unread || secondary.unread,
+      canFocus: primary.canFocus || secondary.canFocus,
+      messageCount: maxNullableNumber(primary.messageCount, secondary.messageCount),
+      totalTokens: maxNullableNumber(primary.totalTokens, secondary.totalTokens),
+      lastAsked: primary.lastAsked ?? secondary.lastAsked,
+      lastSaid: primary.lastSaid ?? secondary.lastSaid,
+      latestTool: primary.latestTool ?? secondary.latestTool,
+      progress: primary.progress ?? secondary.progress,
+      toolBreakdown: primary.toolBreakdown ?? secondary.toolBreakdown
+    }
+  }
+
+  for (const task of tasks) {
+    if (task.state !== 'working' || isGenericSessionTitle(task.title)) {
+      result.push(task)
+      continue
+    }
+
+    const matchIdx = result.findIndex((existing) => {
+      if (existing.state !== 'working') return false
+      if (existing.hostId !== task.hostId) return false
+      if (!sameAgent(existing.agent, task.agent)) return false
+      if (!sameWorkspace(existing, task)) return false
+      if (isGenericSessionTitle(existing.title)) return false
+      return titlesMatch(existing.title, task.title)
+    })
+
+    if (matchIdx === -1) {
+      result.push(task)
+      continue
+    }
+
+    const existing = result[matchIdx]
+    const existingScore = workingTaskScore(existing)
+    const incomingScore = workingTaskScore(task)
+    const incomingWins =
+      incomingScore > existingScore ||
+      (incomingScore === existingScore && task.updatedAt > existing.updatedAt)
+
+    result[matchIdx] = incomingWins
+      ? mergePair(task, existing)
+      : mergePair(existing, task)
+  }
+
+  return result
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   const disposables: Disposable[] = []
   activeDisposables = disposables
@@ -178,9 +347,14 @@ export default function activate(orca: OrcaWorkerApi): void {
   const toolBreakdownByTarget = new Map<string, ToolBreakdown>()
   const lastToolEventByTarget = new Map<string, number>()
 
+  // Persistent in-memory Agent progress index (survives turn end so Bot task cards & detail view retain latest todo list)
+  const recentProgressIndex = new Map<string, CachedAgentProgress>()
+
   // Cross-host & Bot Items state collected from `orca` CLI
   let cliAgents: CliAgentEntry[] = []
   let cliBotItems: BotItem[] = []
+  let cliBotWorks: BotWorkEntry[] = []
+  const taskDetailCache = new Map<string, CachedTaskDetail>()
   let cliHosts: HostStatus[] = [
     {
       id: 'local',
@@ -319,6 +493,54 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  const getCachedDetailForItem = (item: BotItem): CachedTaskDetail | null => {
+    const byUid = taskDetailCache.get(`uid:${item.uid}`)
+    if (byUid) return byUid
+    if (item.number !== null) {
+      const byNum = taskDetailCache.get(`num:${item.number}`)
+      if (byNum) return byNum
+    }
+    return null
+  }
+
+  const storeTaskDetailCache = (detail: BotItemShowDetail, fetchedAt: number): void => {
+    const entry: CachedTaskDetail = { detail, fetchedAt }
+    taskDetailCache.set(`uid:${detail.item.uid}`, entry)
+    if (detail.item.number !== null) {
+      taskDetailCache.set(`num:${detail.item.number}`, entry)
+    }
+  }
+
+  const prefetchActiveBotItemDetails = async (items: readonly BotItem[]): Promise<void> => {
+    const collector = getActiveOrcaCliCollector()
+    if (!collector.showBotItem) return
+    const now = Date.now()
+    const candidates = items
+      .filter(
+        (item) =>
+          (item.status === 'needs_you' || item.status === 'in_progress' || item.status === 'waiting') &&
+          item.number !== null
+      )
+      .filter((item) => {
+        const cached = getCachedDetailForItem(item)
+        return !cached || now - cached.fetchedAt >= TASK_DETAIL_CACHE_TTL_MS
+      })
+      .slice(0, MAX_PREFETCH_BOT_ITEMS)
+
+    if (candidates.length === 0) return
+
+    await runInBatches(candidates, PREFETCH_CONCURRENCY, async (item) => {
+      try {
+        const res = await collector.showBotItem!(item.number!, { timeoutMs: PREFETCH_TIMEOUT_MS })
+        if (res.ok && res.detail) {
+          storeTaskDetailCache(res.detail, Date.now())
+        }
+      } catch {
+        // Prefetch is best-effort and must never disrupt snapshot refresh
+      }
+    })
+  }
+
   const refreshCliData = async (force: boolean): Promise<void> => {
     const now = Date.now()
     if (!force && cliUpdatedAt !== null && now - cliUpdatedAt < CLI_REFRESH_INTERVAL_MS) {
@@ -336,10 +558,13 @@ export default function activate(orca: OrcaWorkerApi): void {
           clearDegraded('orca.cli')
           cliAgents = result.agents
           cliBotItems = result.botItems
+          cliBotWorks = result.botWorks ?? []
           cliHosts = result.hosts
+          await prefetchActiveBotItemDetails(cliBotItems)
         } else {
           cliAgents = []
           cliBotItems = []
+          cliBotWorks = []
           cliHosts = result.hosts
           if (result.degradedReason) {
             recordDegraded('orca.cli', result.degradedReason)
@@ -358,6 +583,490 @@ export default function activate(orca: OrcaWorkerApi): void {
       await cliRefreshPromise
     } finally {
       cliRefreshPromise = null
+    }
+  }
+
+  const indexRecentProgress = (
+    progress: TaskProgress,
+    terminalId: string | null,
+    workspaceId: string | null,
+    agent: string | null,
+    now: number
+  ): void => {
+    // Resolve matching session/title/bot metadata from liveAgents or cliAgents
+    let sessionId: string | null = null
+    let title: string | null = null
+    let botName: string | null = null
+
+    for (const rec of liveAgents.values()) {
+      if (
+        (terminalId && rec.terminalId === terminalId) ||
+        (workspaceId && rec.workspaceId === workspaceId && (!agent || !rec.agent || rec.agent === agent))
+      ) {
+        sessionId = rec.sessionId ?? sessionId
+        title = rec.taskTitle ?? rec.title ?? title
+        if (rec.terminalId === terminalId) break
+      }
+    }
+
+    for (const cli of cliAgents) {
+      if (cli.isRemote) continue
+      const cliWsId = resolveWorkspaceId(cli.worktreeId, cli.path)
+      if (
+        (terminalId && cli.terminalId === terminalId) ||
+        (sessionId && normalizeSessionId(cli.sessionId) === normalizeSessionId(sessionId)) ||
+        (workspaceId && cliWsId === workspaceId && (!agent || !cli.agent || cli.agent === agent))
+      ) {
+        sessionId = sessionId ?? cli.sessionId
+        title = title ?? cli.taskTitle ?? cli.title
+        botName = botName ?? cli.botName
+        break
+      }
+    }
+
+    const entry: CachedAgentProgress = {
+      progress,
+      terminalId,
+      workspaceId,
+      agent,
+      sessionId,
+      title,
+      botName,
+      updatedAt: now
+    }
+
+    if (terminalId) recentProgressIndex.set(`terminal:${terminalId}`, entry)
+    if (workspaceId && agent) recentProgressIndex.set(`ws:${workspaceId}:agent:${agent}`, entry)
+    if (workspaceId) recentProgressIndex.set(`ws:${workspaceId}`, entry)
+    const normSess = normalizeSessionId(sessionId)
+    if (normSess) recentProgressIndex.set(`session:${normSess}`, entry)
+    const normTitle = normalizeTitleForMatch(title)
+    if (normTitle && !isGenericSessionTitle(title)) {
+      recentProgressIndex.set(`title:${normTitle}`, entry)
+    }
+    if (botName) {
+      recentProgressIndex.set(`bot:${botName.toLowerCase()}`, entry)
+    }
+  }
+
+  const lookupRecentProgress = (
+    keys: readonly string[],
+    now: number
+  ): TaskProgress | null => {
+    let best: CachedAgentProgress | null = null
+    for (const key of keys) {
+      const entry = recentProgressIndex.get(key)
+      if (!entry) continue
+      if (now - entry.updatedAt > RECENT_PROGRESS_TTL_MS) continue
+      if (!best || entry.updatedAt > best.updatedAt) {
+        best = entry
+      }
+    }
+    return best ? best.progress : null
+  }
+
+  const enrichBotItem = (
+    rawItem: BotItem,
+    tasks: readonly AgentTaskItem[],
+    detail: BotItemShowDetail | null,
+    now: number
+  ): {
+    item: BotItem
+    linkedAgents: LinkedAgentInfo[]
+    recentTools: ToolActivityItem[]
+  } => {
+    const baseItem: BotItem = detail
+      ? {
+          ...rawItem,
+          ...detail.item,
+          botName: detail.item.botName || rawItem.botName,
+          botId: detail.item.botId ?? rawItem.botId,
+          chatId: detail.item.chatId ?? rawItem.chatId,
+          chatKind: detail.item.chatKind ?? rawItem.chatKind,
+          chatHandle: detail.item.chatHandle ?? rawItem.chatHandle,
+          chatTitle: detail.item.chatTitle ?? rawItem.chatTitle
+        }
+      : rawItem
+
+    const isOpenItem =
+      baseItem.status === 'in_progress' ||
+      baseItem.status === 'needs_you' ||
+      baseItem.status === 'waiting'
+
+    // Build lookup of bot work entries matching this item's dispatches
+    const dispatchRefs = new Set<string>()
+    const dispatchLinks = baseItem.links.filter(
+      (l) => l.kind === 'dispatch' || l.kind === 'worker'
+    )
+    for (const link of dispatchLinks) {
+      if (link.ref) dispatchRefs.add(link.ref)
+      if (link.latest) dispatchRefs.add(link.latest)
+    }
+    const matchedWorks = cliBotWorks.filter((w) => dispatchRefs.has(w.dispatchId))
+    const workWorkspaces = new Set(
+      matchedWorks
+        .map((w) => w.workspace?.trim().toLowerCase())
+        .filter((v): v is string => Boolean(v))
+    )
+
+    const normChatId = normalizeSessionId(baseItem.chatId)
+    const matchedTaskMap = new Map<string, AgentTaskItem>()
+
+    const sameAgentKind = (a: string | null | undefined, b: string | null | undefined): boolean => {
+      if (!a || !b) return true
+      return a.trim().toLowerCase() === b.trim().toLowerCase()
+    }
+
+    for (const task of tasks) {
+      if (task.state === 'history') continue
+
+      // Match 1: Direct dispatch title / bot-work workspace match
+      const matchesDispatch = dispatchLinks.some((link) => {
+        if (!sameAgentKind(link.agent, task.agent)) return false
+        if (link.title && (titlesMatch(link.title, task.title) || titlesMatch(link.title, task.taskTitle))) {
+          return true
+        }
+        return false
+      })
+      const matchesWork = matchedWorks.some((w) => {
+        if (!sameAgentKind(w.agent, task.agent)) return false
+        if (w.title && (titlesMatch(w.title, task.title) || titlesMatch(w.title, task.taskTitle))) {
+          return true
+        }
+        if (
+          w.workspace &&
+          (task.workspaceName.toLowerCase() === w.workspace.toLowerCase() ||
+            task.branch?.toLowerCase() === w.workspace.toLowerCase()) &&
+          task.state === 'working' &&
+          w.state === 'working'
+        ) {
+          return true
+        }
+        return false
+      })
+
+      if (matchesDispatch || matchesWork) {
+        matchedTaskMap.set(task.id, task)
+        continue
+      }
+
+      // Match 2: Open item match by chatId, item title, or non-generic chatTitle
+      if (isOpenItem) {
+        const taskNormSess = normalizeSessionId(task.sessionId)
+        const taskPaneIds = extractPaneSessionIds(task.paneKey)
+        const matchesChatId = Boolean(
+          normChatId && (taskNormSess === normChatId || taskPaneIds.includes(normChatId))
+        )
+        const matchesItemTitle =
+          titlesMatch(baseItem.title, task.title) || titlesMatch(baseItem.title, task.taskTitle)
+        const matchesChatTitle = Boolean(
+          baseItem.chatTitle &&
+            baseItem.chatTitle.toLowerCase() !== 'home' &&
+            titlesMatch(baseItem.chatTitle, task.title) &&
+            (!task.botName || task.botName.toLowerCase() === baseItem.botName.toLowerCase())
+        )
+        if (matchesChatId || matchesItemTitle || matchesChatTitle) {
+          matchedTaskMap.set(task.id, task)
+        }
+      }
+    }
+
+    // Match 3: Fallback for in_progress item with no matches yet -> working agent in same bot workspace
+    if (isOpenItem && matchedTaskMap.size === 0) {
+      for (const task of tasks) {
+        if (
+          task.state === 'working' &&
+          task.botName &&
+          task.botName.toLowerCase() === baseItem.botName.toLowerCase()
+        ) {
+          matchedTaskMap.set(task.id, task)
+        }
+      }
+    }
+
+    const matchedTasks = Array.from(matchedTaskMap.values()).sort(compareTasks)
+
+    // Priority 1 progress lookup: live matched task progress -> cached recentProgressIndex
+    let agentProgress: TaskProgress | null = null
+    for (const task of matchedTasks) {
+      if (task.progress && task.progress.steps.length > 0) {
+        if (
+          !agentProgress ||
+          (task.state === 'working' && task.progress.updatedAt >= agentProgress.updatedAt) ||
+          task.progress.updatedAt > agentProgress.updatedAt
+        ) {
+          agentProgress = task.progress
+        }
+      }
+    }
+
+    if (!agentProgress) {
+      const lookupKeys: string[] = []
+      for (const task of matchedTasks) {
+        if (task.terminalId) lookupKeys.push(`terminal:${task.terminalId}`)
+        const tNormSess = normalizeSessionId(task.sessionId)
+        if (tNormSess) lookupKeys.push(`session:${tNormSess}`)
+        if (task.workspaceId && task.agent) {
+          lookupKeys.push(`ws:${task.workspaceId}:agent:${task.agent}`)
+        }
+        if (task.workspaceId) lookupKeys.push(`ws:${task.workspaceId}`)
+        const tNormTitle = normalizeTitleForMatch(task.title)
+        if (tNormTitle) lookupKeys.push(`title:${tNormTitle}`)
+      }
+      if (isOpenItem) {
+        if (normChatId) lookupKeys.push(`session:${normChatId}`)
+        const itemNormTitle = normalizeTitleForMatch(baseItem.title)
+        if (itemNormTitle) lookupKeys.push(`title:${itemNormTitle}`)
+        for (const link of dispatchLinks) {
+          const linkNormTitle = normalizeTitleForMatch(link.title)
+          if (linkNormTitle) lookupKeys.push(`title:${linkNormTitle}`)
+        }
+        if (matchedTasks.length === 0 && baseItem.botName) {
+          lookupKeys.push(`bot:${baseItem.botName.toLowerCase()}`)
+        }
+      }
+      agentProgress = lookupRecentProgress(lookupKeys, now)
+    }
+
+    // Active agent tool for Priority 4 `in_progress` label enrichment
+    let activeAgentTool: TaskToolPreview | null = null
+    for (const task of matchedTasks) {
+      if (task.state === 'working' && task.latestTool) {
+        if (!activeAgentTool || task.latestTool.status === 'running') {
+          activeAgentTool = task.latestTool
+          if (task.latestTool.status === 'running') break
+        }
+      }
+    }
+
+    // Priority 2 checklist texts (ordered oldest -> newest so newer comments override status)
+    const checklistTexts: (string | null | undefined)[] = [
+      detail?.fullDescription ?? baseItem.description,
+      detail?.fullDoneMeans ?? baseItem.doneMeans
+    ]
+    if (detail?.events && detail.events.length > 0) {
+      const chronological = detail.events.slice().sort((a, b) => a.at - b.at)
+      for (const ev of chronological) {
+        if (ev.body) checklistTexts.push(ev.body)
+      }
+    }
+    for (const link of baseItem.links) {
+      if (link.reportBody) checklistTexts.push(link.reportBody)
+    }
+
+    const progress = computeBotItemProgress({
+      status: baseItem.status,
+      waitReason: detail?.fullWaitReason ?? baseItem.waitReason,
+      links: baseItem.links,
+      agentProgress,
+      activeAgentTool,
+      checklistTexts,
+      updatedAt: baseItem.updatedAt
+    })
+
+    const linkedAgents: LinkedAgentInfo[] = matchedTasks.map((t) => ({
+      id: t.id,
+      title: t.title,
+      agent: t.agent,
+      state: t.state,
+      hostId: t.hostId,
+      hostName: t.hostName,
+      isRemote: t.isRemote,
+      workspaceId: t.workspaceId,
+      workspaceName: t.workspaceName,
+      terminalId: t.terminalId,
+      terminalHandle: t.terminalHandle ?? t.terminalId ?? formatSessionHandle(t.sessionId),
+      sessionId: t.sessionId,
+      canFocus: t.canFocus,
+      latestTool: t.latestTool,
+      progress: t.progress,
+      updatedAt: t.updatedAt
+    }))
+
+    // Related recent tool activities
+    const relatedTerminals = new Set(
+      matchedTasks.map((t) => t.terminalId).filter((v): v is string => Boolean(v))
+    )
+    const relatedWorkspaces = new Set(
+      matchedTasks.map((t) => t.workspaceId).filter((v): v is string => Boolean(v))
+    )
+    const recentTools = toolActivities
+      .filter((act) => {
+        if (act.terminalId && relatedTerminals.has(act.terminalId)) return true
+        if (act.workspaceId && relatedWorkspaces.has(act.workspaceId)) return true
+        if (act.workspaceName && workWorkspaces.has(act.workspaceName.toLowerCase())) return true
+        return false
+      })
+      .slice(0, 20)
+
+    // Resolve target workspace for Bot task card ("打开工作区"):
+    // Priority 1: linked active/recent dispatch -> project worktree/workspace from matchedTasks or botWork
+    // Priority 2: fallback to the owning Bot's local folder workspace (`workspace.list` / `~/.orca/bots/...`)
+    let resolvedWorkspace: {
+      workspaceId: string | null
+      workspaceName: string | null
+      workspaceHostId: string | null
+      workspaceHostName: string | null
+      workspaceIsRemote: boolean
+      workspacePath: string | null
+      workspaceTerminalHandle: string | null
+    } = {
+      workspaceId: baseItem.workspaceId ?? null,
+      workspaceName: baseItem.workspaceName ?? null,
+      workspaceHostId: baseItem.workspaceHostId ?? null,
+      workspaceHostName: baseItem.workspaceHostName ?? null,
+      workspaceIsRemote: Boolean(baseItem.workspaceIsRemote),
+      workspacePath: baseItem.workspacePath ?? null,
+      workspaceTerminalHandle: baseItem.workspaceTerminalHandle ?? null
+    }
+
+    const pickFromTask = (t: AgentTaskItem): typeof resolvedWorkspace => ({
+      workspaceId: t.workspaceId,
+      workspaceName: t.workspaceName,
+      workspaceHostId: t.hostId,
+      workspaceHostName: t.hostName,
+      workspaceIsRemote: t.isRemote,
+      workspacePath: t.pathShort,
+      workspaceTerminalHandle: t.terminalHandle ?? t.terminalId ?? formatSessionHandle(t.sessionId)
+    })
+
+    if (!resolvedWorkspace.workspaceId && !resolvedWorkspace.workspaceIsRemote) {
+      // 1a. Prefer non-bot project worktree/workspace from matchedTasks (working first)
+      const projectTask = matchedTasks.find(
+        (t) =>
+          (t.workspaceId || t.isRemote) &&
+          (!t.botName || t.workspaceKind === 'worktree')
+      )
+      if (projectTask) {
+        resolvedWorkspace = pickFromTask(projectTask)
+      }
+    }
+
+    if (!resolvedWorkspace.workspaceId && !resolvedWorkspace.workspaceIsRemote && matchedWorks.length > 0) {
+      // 1b. Resolve from `bot work list` entries (local workspace match or remote server info)
+      const orderedWorks = matchedWorks.slice().sort((a, b) => {
+        const aw = a.state === 'working' ? 0 : 1
+        const bw = b.state === 'working' ? 0 : 1
+        if (aw !== bw) return aw - bw
+        return (b.startedAt ?? 0) - (a.startedAt ?? 0)
+      })
+      for (const work of orderedWorks) {
+        if (work.server && work.server !== 'local') {
+          const remoteCli = cliAgents.find(
+            (c) =>
+              c.isRemote &&
+              (c.hostName === work.server || c.hostId === work.server) &&
+              (!work.workspace ||
+                c.workspaceName.toLowerCase() === work.workspace.toLowerCase() ||
+                c.branch?.toLowerCase() === work.workspace.toLowerCase())
+          )
+          resolvedWorkspace = {
+            workspaceId: remoteCli?.worktreeId ?? null,
+            workspaceName: remoteCli?.workspaceName ?? work.workspace ?? work.server,
+            workspaceHostId: remoteCli?.hostId ?? work.server,
+            workspaceHostName: remoteCli?.hostName ?? work.server,
+            workspaceIsRemote: true,
+            workspacePath: shortenPath(remoteCli?.path ?? work.workspace),
+            workspaceTerminalHandle:
+              remoteCli?.terminalHandle ??
+              remoteCli?.terminalId ??
+              formatSessionHandle(remoteCli?.sessionId)
+          }
+          break
+        }
+        if (work.workspace) {
+          const targetLower = work.workspace.toLowerCase()
+          const matchedLocalWs = Array.from(workspaces.values()).find(
+            (ws) =>
+              ws.id === work.workspace ||
+              ws.name.toLowerCase() === targetLower ||
+              ws.branch?.toLowerCase() === targetLower
+          )
+          if (matchedLocalWs) {
+            resolvedWorkspace = {
+              workspaceId: matchedLocalWs.id,
+              workspaceName: matchedLocalWs.name,
+              workspaceHostId: matchedLocalWs.hostId ?? 'local',
+              workspaceHostName:
+                matchedLocalWs.hostId && matchedLocalWs.hostId !== 'local'
+                  ? matchedLocalWs.hostId
+                  : '本机',
+              workspaceIsRemote: Boolean(matchedLocalWs.hostId && matchedLocalWs.hostId !== 'local'),
+              workspacePath: shortenPath(matchedLocalWs.path),
+              workspaceTerminalHandle: null
+            }
+            break
+          }
+        }
+      }
+    }
+
+    if (!resolvedWorkspace.workspaceId && !resolvedWorkspace.workspaceIsRemote) {
+      // 1c. Any remaining matchedTask with a workspaceId (e.g. bot home chat session)
+      const anyTaskWithWs = matchedTasks.find((t) => Boolean(t.workspaceId))
+      if (anyTaskWithWs) {
+        resolvedWorkspace = pickFromTask(anyTaskWithWs)
+      }
+    }
+
+    if (!resolvedWorkspace.workspaceId && !resolvedWorkspace.workspaceIsRemote && baseItem.botName) {
+      // 2. Fallback to the Bot's local folder workspace (`workspace.list` name or `~/.orca/bots/...` path or CLI bot worktree)
+      const botLower = baseItem.botName.trim().toLowerCase()
+      const botWsFromList =
+        Array.from(workspaces.values()).find(
+          (ws) =>
+            (!ws.hostId || ws.hostId === 'local') &&
+            ws.name.trim().toLowerCase() === botLower
+        ) ??
+        Array.from(workspaces.values()).find((ws) => {
+          if (ws.hostId && ws.hostId !== 'local') return false
+          const normPath = normalizePathForMatch(ws.path)?.toLowerCase() ?? ''
+          if (!normPath.includes('/.orca/bots/') && !normPath.includes('\\.orca\\bots\\')) {
+            return false
+          }
+          return basenameFromPath(normPath).toLowerCase() === botLower
+        })
+
+      if (botWsFromList) {
+        resolvedWorkspace = {
+          workspaceId: botWsFromList.id,
+          workspaceName: botWsFromList.name,
+          workspaceHostId: 'local',
+          workspaceHostName: '本机',
+          workspaceIsRemote: false,
+          workspacePath: shortenPath(botWsFromList.path),
+          workspaceTerminalHandle: null
+        }
+      } else {
+        const botCli = cliAgents.find(
+          (c) => !c.isRemote && c.botName && c.botName.trim().toLowerCase() === botLower
+        )
+        if (botCli) {
+          const cliWsId = resolveWorkspaceId(botCli.worktreeId, botCli.path)
+          const wsObj = cliWsId ? workspaces.get(cliWsId) : undefined
+          if (wsObj || cliWsId) {
+            resolvedWorkspace = {
+              workspaceId: wsObj?.id ?? cliWsId,
+              workspaceName: wsObj?.name ?? botCli.workspaceName,
+              workspaceHostId: 'local',
+              workspaceHostName: '本机',
+              workspaceIsRemote: false,
+              workspacePath: shortenPath(wsObj?.path ?? botCli.path),
+              workspaceTerminalHandle: null
+            }
+          }
+        }
+      }
+    }
+
+    return {
+      item: {
+        ...baseItem,
+        ...resolvedWorkspace,
+        progress
+      },
+      linkedAgents,
+      recentTools
     }
   }
 
@@ -545,11 +1254,25 @@ export default function activate(orca: OrcaWorkerApi): void {
         record.agent ?? matchedCli?.agent ?? null,
         mergedTitles
       )
+      const cliSession =
+        matchedCli &&
+        (matchedCli.sessionId || matchedCli.paneKey) &&
+        normalizeSessionId(matchedCli.sessionId) !== normalizeSessionId(session?.sessionId)
+          ? findMatchingSession(
+              matchedCli.sessionId,
+              matchedCli.paneKey,
+              wsId,
+              matchedCli.path ?? ws?.path ?? null,
+              matchedCli.agent ?? record.agent ?? null,
+              []
+            )
+          : undefined
 
       if (wsId) workspacesWithLiveAgents.add(wsId)
       recordRepresentedIds(record.sessionId, record.paneKey)
       recordRepresentedIds(matchedCli?.sessionId, matchedCli?.paneKey)
       if (session) recordRepresentedIds(session.sessionId, null)
+      if (cliSession) recordRepresentedIds(cliSession.sessionId, null)
 
       const termTitle =
         record.terminalId && wsId
@@ -609,6 +1332,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       const { silentMs, stalled } = computeStallInfo(effectiveState, lastEventAt, now)
 
       const mergedSessionId = record.sessionId ?? matchedCli?.sessionId ?? session?.sessionId ?? null
+      const mergedTerminalId = record.terminalId ?? matchedCli?.terminalId ?? null
+      const mergedTerminalHandle =
+        matchedCli?.terminalHandle ??
+        mergedTerminalId ??
+        formatSessionHandle(mergedSessionId)
 
       tasks.push({
         id: record.key,
@@ -624,7 +1352,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         hostName: '本机',
         isRemote: false,
         botName: matchedCli?.botName ?? null,
-        terminalId: record.terminalId ?? matchedCli?.terminalId ?? null,
+        terminalId: mergedTerminalId,
+        terminalHandle: mergedTerminalHandle,
         terminalTitle: termTitle,
         paneKey: record.paneKey ?? matchedCli?.paneKey ?? null,
         sessionId: mergedSessionId,
@@ -641,7 +1370,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         focused: Boolean(wsId && wsId === focusedWorkspaceId),
         unread: Boolean(ws?.unread || matchedCli?.unread),
         canFocus: Boolean(
-          (wsId && canFocusWorkspace) || ((record.terminalId ?? matchedCli?.terminalId) && canFocusTerminal)
+          (wsId && canFocusWorkspace) ||
+            (mergedTerminalId && canFocusTerminal) ||
+            (mergedTerminalHandle && cliAvailable)
         ),
         canResume: Boolean(
           canResumeCap &&
@@ -650,8 +1381,14 @@ export default function activate(orca: OrcaWorkerApi): void {
             mergedSessionId &&
             isResumableAgent(agentName)
         ),
-        messageCount: session?.messageCount ?? null,
-        totalTokens: session?.totalTokens ?? null,
+        messageCount: maxNullableNumber(
+          session?.messageCount ?? null,
+          cliSession?.messageCount ?? null
+        ),
+        totalTokens: maxNullableNumber(
+          session?.totalTokens ?? null,
+          cliSession?.totalTokens ?? null
+        ),
         lastAsked: matchedCli?.lastAsked ?? null,
         lastSaid: matchedCli?.lastSaid ?? null,
         latestTool,
@@ -729,6 +1466,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       const { silentMs, stalled } = computeStallInfo(cli.state, lastEventAt, now)
 
       const wsIdForTask = localWs?.id ?? cli.worktreeId
+      const cliTerminalHandle =
+        cli.terminalHandle ?? cli.terminalId ?? formatSessionHandle(cli.sessionId)
 
       tasks.push({
         id: cli.key,
@@ -745,6 +1484,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         isRemote: cli.isRemote,
         botName: cli.botName,
         terminalId: cli.terminalId,
+        terminalHandle: cliTerminalHandle,
         terminalTitle:
           cli.terminalId && localWs
             ? (terminalsByWorkspace.get(localWs.id)?.get(cli.terminalId) ?? null)
@@ -766,7 +1506,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         canFocus: cli.isRemote
           ? true
           : Boolean(
-              (localWs && canFocusWorkspace) || (cli.terminalId && canFocusTerminal)
+              (localWs && canFocusWorkspace) ||
+                (cli.terminalId && canFocusTerminal) ||
+                (cliTerminalHandle && cliAvailable)
             ),
         canResume: Boolean(
           !cli.isRemote &&
@@ -824,6 +1566,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         isRemote: Boolean(ws.hostId && ws.hostId !== 'local'),
         botName: null,
         terminalId: firstTerminalId,
+        terminalHandle: firstTerminalId,
         terminalTitle: firstTerminalTitle,
         paneKey: null,
         sessionId: null,
@@ -896,6 +1639,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         isRemote: Boolean(session.hostId && session.hostId !== 'local'),
         botName: null,
         terminalId: null,
+        terminalHandle: formatSessionHandle(session.sessionId),
         terminalTitle: null,
         paneKey: null,
         sessionId: session.sessionId,
@@ -925,7 +1669,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
     }
 
-    tasks.sort(compareTasks)
+    const dedupedTasks = deduplicateWorkingTasks(tasks, workspaces)
+    dedupedTasks.sort(compareTasks)
 
     // Reconcile per-host counts from merged tasks (excluding history sessions)
     const hostMap = new Map<string, HostStatus>()
@@ -952,7 +1697,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     let unread = 0
     let unreadOrIdle = 0
 
-    for (const task of tasks) {
+    for (const task of dedupedTasks) {
       if (task.state === 'working') working++
       else if (task.state === 'blocked') blocked++
       else if (task.state === 'waiting') waiting++
@@ -981,13 +1726,15 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
-    const sortedBotItems = cliBotItems.slice().sort(compareBotItems)
+    const enrichedBotItems = cliBotItems
+      .map((item) => enrichBotItem(item, dedupedTasks, getCachedDetailForItem(item)?.detail ?? null, now).item)
+      .sort(compareBotItems)
     let botNeedsYou = 0
     let botInProgress = 0
     let botWaiting = 0
     let botPlanned = 0
     let botDone = 0
-    for (const item of sortedBotItems) {
+    for (const item of enrichedBotItems) {
       if (item.status === 'needs_you') botNeedsYou++
       else if (item.status === 'in_progress') botInProgress++
       else if (item.status === 'waiting') botWaiting++
@@ -1007,7 +1754,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const offlineHosts = hosts.filter((h) => !h.reachable).length
 
     const counts: MonitorCounts = {
-      total: tasks.length,
+      total: dedupedTasks.length,
       working,
       needsAttention,
       agentAttention,
@@ -1023,7 +1770,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       botWaiting,
       botPlanned,
       botDone,
-      botTotal: sortedBotItems.length,
+      botTotal: enrichedBotItems.length,
       automations: automations.length,
       enabledAutomations: automations.filter((item) => item.enabled).length,
       toolsRunning: toolActivities.filter((item) => item.status === 'running').length,
@@ -1044,8 +1791,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       hosts,
       projects: projectList,
       workspaces: workspaceList,
-      tasks,
-      botItems: sortedBotItems,
+      tasks: dedupedTasks,
+      botItems: enrichedBotItems,
       toolActivities: toolActivities.slice(0, MAX_TOOL_ACTIVITIES),
       automations: automations.slice(),
       counts,
@@ -1714,6 +2461,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       for (const key of keys) {
         progressByTarget.set(key, parsed)
       }
+      indexRecentProgress(parsed, terminalId, workspaceId, agent, now)
     }
   }
 
@@ -1881,16 +2629,242 @@ export default function activate(orca: OrcaWorkerApi): void {
   )
 
   disposables.push(
+    orca.panels.handle('monitor.getTaskDetail', async (input) => {
+      if (!initialized) {
+        await refreshAll({ forceCli: false })
+      }
+      const now = Date.now()
+      const existingItem = cliBotItems.find(
+        (b) =>
+          (input.uid && b.uid === input.uid) ||
+          (input.number !== null &&
+            input.number !== undefined &&
+            b.number === input.number &&
+            (!input.botName || b.botName.toLowerCase() === input.botName.toLowerCase()))
+      ) ?? cliBotItems.find((b) => input.number !== null && input.number !== undefined && b.number === input.number)
+
+      const queryId: string | number | null =
+        input.number !== null && input.number !== undefined
+          ? input.number
+          : (input.uid ?? existingItem?.number ?? existingItem?.uid ?? null)
+
+      let cached: CachedTaskDetail | null = null
+      if (existingItem) {
+        cached = getCachedDetailForItem(existingItem)
+      } else if (input.uid) {
+        cached = taskDetailCache.get(`uid:${input.uid}`) ?? null
+      } else if (input.number !== null && input.number !== undefined) {
+        cached = taskDetailCache.get(`num:${input.number}`) ?? null
+      }
+
+      const isCacheFresh = Boolean(cached && now - cached.fetchedAt < TASK_DETAIL_CACHE_TTL_MS)
+      let activeDetail: BotItemShowDetail | null = cached?.detail ?? null
+      let fromCache = Boolean(activeDetail)
+      let fetchedAt = cached?.fetchedAt ?? now
+      let fetchError: string | undefined
+
+      if (queryId !== null && (input.forceRefresh || !isCacheFresh)) {
+        const collector = getActiveOrcaCliCollector()
+        if (collector.showBotItem) {
+          try {
+            const res = await collector.showBotItem(queryId)
+            if (res.ok && res.detail) {
+              activeDetail = res.detail
+              fetchedAt = Date.now()
+              fromCache = false
+              storeTaskDetailCache(res.detail, fetchedAt)
+              // Keep cliBotItems in sync with freshly fetched item
+              const idx = cliBotItems.findIndex((b) => b.uid === res.detail!.item.uid)
+              if (idx >= 0) {
+                cliBotItems[idx] = res.detail.item
+              }
+            } else if (res.error) {
+              fetchError = res.error
+            }
+          } catch (err: unknown) {
+            fetchError = errorMessageOf(err)
+          }
+        } else if (!activeDetail) {
+          fetchError = '当前环境未启用 orca CLI 任务详情拉取'
+        }
+      }
+
+      const snapshot = buildSnapshot()
+      const baseItem: BotItem | null =
+        activeDetail?.item ??
+        existingItem ??
+        (queryId !== null
+          ? {
+              uid: input.uid ?? `item:${queryId}`,
+              number: typeof input.number === 'number' ? input.number : null,
+              botId: null,
+              botName: input.botName || 'Bot',
+              title: `任务 #${queryId}`,
+              status: 'planned',
+              doneMeans: null,
+              question: null,
+              waitReason: null,
+              chatTitle: null,
+              dispatchCount: 0,
+              activeDispatchCount: 0,
+              links: [],
+              updatedAt: now,
+              createdAt: null,
+              closedAt: null
+            }
+          : null)
+
+      if (!baseItem) {
+        return {
+          ok: false,
+          error: fetchError ?? '未找到对应任务卡',
+          fromCache: false,
+          fetchedAt: now,
+          item: {
+            uid: 'missing',
+            number: input.number ?? null,
+            botId: null,
+            botName: input.botName || 'Bot',
+            title: '未找到任务卡',
+            status: 'planned',
+            doneMeans: null,
+            question: null,
+            waitReason: null,
+            chatTitle: null,
+            dispatchCount: 0,
+            activeDispatchCount: 0,
+            links: [],
+            progress: computeBotItemProgress({ status: 'planned' }),
+            updatedAt: now,
+            createdAt: null,
+            closedAt: null
+          },
+          fullDescription: null,
+          fullDoneMeans: null,
+          fullQuestion: null,
+          questionOptions: [],
+          fullWaitReason: null,
+          fullCloseNote: null,
+          events: [],
+          linkedAgents: [],
+          recentTools: []
+        } satisfies TaskDetailPayload
+      }
+
+      const enriched = enrichBotItem(baseItem, snapshot.tasks, activeDetail, now)
+      const events: TaskDetailEvent[] = (activeDetail?.events ?? [])
+        .slice()
+        .sort((a, b) => b.at - a.at)
+
+      return {
+        ok: Boolean(activeDetail || existingItem),
+        error: fetchError,
+        fromCache,
+        fetchedAt,
+        item: enriched.item,
+        fullDescription: activeDetail?.fullDescription ?? baseItem.description ?? null,
+        fullDoneMeans: activeDetail?.fullDoneMeans ?? baseItem.doneMeans ?? null,
+        fullQuestion: activeDetail?.fullQuestion ?? baseItem.question ?? null,
+        questionOptions: activeDetail?.questionOptions ?? baseItem.questionOptions ?? [],
+        fullWaitReason: activeDetail?.fullWaitReason ?? baseItem.waitReason ?? null,
+        fullCloseNote: activeDetail?.fullCloseNote ?? baseItem.closeNote ?? null,
+        events,
+        linkedAgents: enriched.linkedAgents,
+        recentTools: enriched.recentTools
+      } satisfies TaskDetailPayload
+    })
+  )
+
+  disposables.push(
     orca.panels.handle('monitor.focusTask', async (input) => {
       let workspaceOpened = false
       let terminalFocused = false
+      let switchedViaCli = false
       const errors: string[] = []
 
-      const hostLabel = input.hostName || '远端主机'
+      const hostLabel = input.hostName || input.hostId || '远端主机'
       const wsLabel = input.workspaceName || input.workspaceId || '对应工作区'
+      const effectiveHandle =
+        input.terminalHandle?.trim() ||
+        input.terminalId?.trim() ||
+        formatSessionHandle(input.sessionId)
+      const collector = getActiveOrcaCliCollector()
 
       if (input.isRemote) {
-        // Remote workspaces may not be directly openable via local workspace.open
+        // If caller specifically asked to open workspace, check local proxy first, then remote chat handle, then clear hint
+        if (input.preferWorkspace) {
+          if (input.workspaceId && workspaces.has(input.workspaceId) && orca.host.has('workspace.open')) {
+            try {
+              await orca.host.call('workspace.open', { workspaceId: input.workspaceId })
+              return {
+                ok: true,
+                workspaceOpened: true,
+                terminalFocused: false,
+                switchedViaCli: false,
+                message: `已打开远端主机「${hostLabel}」工作区「${wsLabel}」`
+              }
+            } catch (err: unknown) {
+              errors.push(errorMessageOf(err))
+            }
+          }
+          const envSelector = input.hostName || input.hostId || null
+          if (effectiveHandle && envSelector && collector.switchTerminal) {
+            try {
+              const switchRes = await collector.switchTerminal({
+                terminalHandle: effectiveHandle,
+                environment: envSelector
+              })
+              if (switchRes.ok) {
+                return {
+                  ok: true,
+                  workspaceOpened: false,
+                  terminalFocused: true,
+                  switchedViaCli: true,
+                  message: `已切换到远端主机「${hostLabel}」的关联对话（工作区：${wsLabel}）`
+                }
+              }
+              if (switchRes.errorMessage) errors.push(switchRes.errorMessage)
+            } catch (err: unknown) {
+              errors.push(errorMessageOf(err))
+            }
+          }
+          return {
+            ok: false,
+            workspaceOpened: false,
+            terminalFocused: false,
+            switchedViaCli: false,
+            message:
+              errors.length > 0
+                ? `无法打开远端主机「${hostLabel}」工作区「${wsLabel}」：${errors.join('；')}`
+                : `该任务工作区位于远端主机「${hostLabel}」（${wsLabel}），请在 Orca 左侧远端环境列表中打开查看`
+          }
+        }
+
+        const envSelector = input.hostName || input.hostId || null
+        if (effectiveHandle && envSelector && collector.switchTerminal) {
+          try {
+            const switchRes = await collector.switchTerminal({
+              terminalHandle: effectiveHandle,
+              environment: envSelector
+            })
+            if (switchRes.ok) {
+              return {
+                ok: true,
+                workspaceOpened: false,
+                terminalFocused: true,
+                switchedViaCli: true,
+                message: `已跳转到远端主机「${hostLabel}」的对话`
+              }
+            }
+            if (switchRes.errorMessage) {
+              errors.push(switchRes.errorMessage)
+            }
+          } catch (err: unknown) {
+            errors.push(errorMessageOf(err))
+          }
+        }
+
+        // Fallback: open local workspace proxy if present in Host API
         if (input.workspaceId && workspaces.has(input.workspaceId) && orca.host.has('workspace.open')) {
           try {
             await orca.host.call('workspace.open', { workspaceId: input.workspaceId })
@@ -1904,6 +2878,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             ok: true,
             workspaceOpened: true,
             terminalFocused: false,
+            switchedViaCli: false,
             message: `已切换到远端主机「${hostLabel}」工作区「${wsLabel}」`
           }
         }
@@ -1911,11 +2886,80 @@ export default function activate(orca: OrcaWorkerApi): void {
           ok: false,
           workspaceOpened: false,
           terminalFocused: false,
-          message: `该会话位于远端主机「${hostLabel}」的工作区「${wsLabel}」，请在 Orca 左侧远端环境列表中打开查看`
+          switchedViaCli: false,
+          message:
+            errors.length > 0
+              ? `跳转远端主机「${hostLabel}」工作区「${wsLabel}」失败：${errors.join('；')}`
+              : `该会话位于远端主机「${hostLabel}」的工作区「${wsLabel}」，请在 Orca 左侧远端环境列表中打开查看`
         }
       }
 
-      if (input.workspaceId && orca.host.has('workspace.open')) {
+      // Local workspace-only jump requested explicitly (e.g. Bot task card "打开工作区" button)
+      if (input.preferWorkspace) {
+        if (input.workspaceId && orca.host.has('workspace.open')) {
+          try {
+            await orca.host.call('workspace.open', { workspaceId: input.workspaceId })
+            return {
+              ok: true,
+              workspaceOpened: true,
+              terminalFocused: false,
+              switchedViaCli: false,
+              message: `已打开工作区「${wsLabel}」`
+            }
+          } catch (err: unknown) {
+            errors.push(`打开工作区失败：${errorMessageOf(err)}`)
+          }
+        }
+        return {
+          ok: false,
+          workspaceOpened: false,
+          terminalFocused: false,
+          switchedViaCli: false,
+          message:
+            errors.join('；') || `当前任务暂未关联可打开的本机工作区（${wsLabel}）`
+        }
+      }
+
+      // Local chain:
+      // 1) Host API terminal.focus (and workspace.open when workspaceId is known alongside terminalId)
+      if (input.terminalId) {
+        if (input.workspaceId && orca.host.has('workspace.open')) {
+          try {
+            await orca.host.call('workspace.open', { workspaceId: input.workspaceId })
+            workspaceOpened = true
+          } catch (err: unknown) {
+            errors.push(`切换工作区失败：${errorMessageOf(err)}`)
+          }
+        }
+        if (orca.host.has('terminal.focus')) {
+          try {
+            const res = await orca.host.call('terminal.focus', { terminalId: input.terminalId })
+            terminalFocused = Boolean(res.focused)
+          } catch (err: unknown) {
+            errors.push(`聚焦终端失败：${errorMessageOf(err)}`)
+          }
+        }
+      }
+
+      // 2) Fallback to CLI `orca terminal switch --terminal <handle>` for structured sessions (orca_session_id:...) or when terminal.focus returned false
+      if (!terminalFocused && effectiveHandle && collector.switchTerminal) {
+        try {
+          const switchRes = await collector.switchTerminal({
+            terminalHandle: effectiveHandle
+          })
+          if (switchRes.ok) {
+            terminalFocused = true
+            switchedViaCli = true
+          } else if (switchRes.errorMessage) {
+            errors.push(`切换对话失败：${switchRes.errorMessage}`)
+          }
+        } catch (err: unknown) {
+          errors.push(`切换对话失败：${errorMessageOf(err)}`)
+        }
+      }
+
+      // 3) Final fallback: open workspace via Host API if not already opened and terminal was not focused
+      if (!terminalFocused && !workspaceOpened && input.workspaceId && orca.host.has('workspace.open')) {
         try {
           await orca.host.call('workspace.open', { workspaceId: input.workspaceId })
           workspaceOpened = true
@@ -1924,25 +2968,21 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       }
 
-      if (input.terminalId && orca.host.has('terminal.focus')) {
-        try {
-          const res = await orca.host.call('terminal.focus', { terminalId: input.terminalId })
-          terminalFocused = Boolean(res.focused)
-        } catch (err: unknown) {
-          errors.push(`聚焦终端失败：${errorMessageOf(err)}`)
-        }
-      }
-
       const ok = workspaceOpened || terminalFocused
       return {
         ok,
         workspaceOpened,
         terminalFocused,
+        switchedViaCli,
         message: ok
           ? terminalFocused
-            ? '已跳转到对应工作区与终端'
-            : '已切换到对应工作区'
-          : errors.join('；') || `当前条目「${wsLabel}」暂无可直接跳转的本机句柄`
+            ? workspaceOpened
+              ? '已跳转到对应工作区与对话'
+              : '已跳转到对应对话'
+            : errors.length > 0
+              ? `未能直接定位具体对话（${errors[0]}），已切换到对应工作区`
+              : '已切换到对应工作区'
+          : errors.join('；') || `当前条目「${wsLabel}」暂无可直接跳转的对话句柄`
       }
     })
   )

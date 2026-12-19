@@ -1,6 +1,6 @@
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
 import * as panel from './panel'
-import type { MonitorSnapshot } from './protocol'
+import type { MonitorSnapshot, TaskDetailPayload } from './protocol'
 import { joinUniqueMetaParts } from './utils'
 
 const NOW = 1_760_000_000_000
@@ -618,6 +618,276 @@ test('regression #3: deduplicates identical workspaceName and branch in card sub
   view = await mount(panel, { host })
   assert.ok(view.find({ text: 'global-agent-monitor · main · ~/Desktop/coding/global-agent-monitor' }))
   assert.equal(view.find({ text: /main · main/ }), null)
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('v0.3: renders Bot task card progress bars, opens dedicated task detail page, returns to overview, and triggers jump-to-chat / open-workspace', async () => {
+  const base = sampleFullStackSnapshot()
+  const focusCalls: Record<string, unknown>[] = []
+  const detailCalls: Record<string, unknown>[] = []
+
+  const snapshot: MonitorSnapshot = {
+    ...base,
+    botItems: [
+      {
+        uid: 'item-100',
+        number: 100,
+        botId: 'b-leeonn',
+        botName: 'Leeonn',
+        title: '升级全局 Agent 总览至 v0.3',
+        status: 'in_progress',
+        doneMeans: '完成任务卡进度条、独立详情页、跳转对话与打开工作区',
+        question: null,
+        waitReason: null,
+        chatId: '47cce41b-f94a-42da-9e66-2ab68a81691a',
+        chatHandle: 'orca_session_id:47cce41b-f94a-42da-9e66-2ab68a81691a',
+        chatTitle: 'Compare Deepseek Harness And Orca',
+        workspaceId: 'ws-alpha',
+        workspaceName: 'alpha-feat',
+        workspaceHostId: 'local',
+        workspaceHostName: '本机',
+        workspaceIsRemote: false,
+        dispatchCount: 2,
+        activeDispatchCount: 1,
+        links: [
+          {
+            kind: 'dispatch',
+            ref: 'ctx_1',
+            title: '实现进度条与详情页',
+            state: 'working',
+            agent: 'antigravity',
+            startedAt: NOW - 60_000
+          }
+        ],
+        progress: {
+          mode: 'steps',
+          source: 'agent-todo',
+          sourceLabel: 'Agent 实时代办',
+          percent: 60,
+          completedCount: 3,
+          totalCount: 5,
+          label: '已完成 3/5 步 (60%)',
+          summary: '当前步骤：构建独立任务详情页 · 3/5 步',
+          currentStepTitle: '构建独立任务详情页',
+          steps: [
+            { title: '实测 item show JSON', status: 'completed' },
+            { title: '实现 4 级进度融合', status: 'completed' },
+            { title: '实现跳转对话与打开工作区', status: 'completed' },
+            { title: '构建独立任务详情页', status: 'in_progress' },
+            { title: '运行全量单测与 check', status: 'pending' }
+          ],
+          updatedAt: NOW - 3_000
+        },
+        updatedAt: NOW - 3_000,
+        createdAt: NOW - 120_000,
+        closedAt: null
+      },
+      {
+        uid: 'item-cancelled',
+        number: 95,
+        botId: 'b-leeonn',
+        botName: 'Leeonn',
+        title: '已取消的旧方案',
+        status: 'cancelled',
+        doneMeans: null,
+        question: null,
+        waitReason: null,
+        chatTitle: 'Home',
+        dispatchCount: 0,
+        activeDispatchCount: 0,
+        links: [],
+        progress: {
+          mode: 'cancelled',
+          source: 'phase',
+          sourceLabel: '阶段状态',
+          percent: null,
+          completedCount: 0,
+          totalCount: 0,
+          label: '已取消',
+          summary: '该任务已取消，不再推进',
+          currentStepTitle: null,
+          steps: [],
+          updatedAt: NOW - 400_000
+        },
+        updatedAt: NOW - 400_000,
+        createdAt: NOW - 500_000,
+        closedAt: NOW - 400_000
+      }
+    ],
+    counts: {
+      ...base.counts,
+      botNeedsYou: 0,
+      botInProgress: 1,
+      activeBotItems: 1,
+      botTotal: 2
+    }
+  }
+
+  const taskDetail: TaskDetailPayload = {
+    ok: true,
+    fromCache: false,
+    fetchedAt: NOW,
+    item: snapshot.botItems[0],
+    fullDescription: '主人要求给每张任务卡加进度条，并提供每个任务的独立详情页与一键跳转能力。',
+    fullDoneMeans: '完成任务卡进度条、独立详情页、跳转对话与打开工作区，并通过全部校验。',
+    fullQuestion: null,
+    questionOptions: [],
+    fullWaitReason: null,
+    fullCloseNote: null,
+    events: [
+      {
+        id: 'ev-2',
+        kind: 'commented',
+        actorKind: 'bot',
+        actorName: 'Leeonn',
+        summary: '进展备注',
+        body: '已将跳转对话和打开工作区需求一并纳入 v0.3.0。',
+        at: NOW - 2_000
+      },
+      {
+        id: 'ev-1',
+        kind: 'made',
+        actorKind: 'bot',
+        actorName: 'Leeonn',
+        summary: '创建任务卡',
+        body: null,
+        at: NOW - 120_000
+      }
+    ],
+    linkedAgents: [
+      {
+        id: 'terminal:t-alpha',
+        title: '重构任务总览组件',
+        agent: 'codex',
+        state: 'working',
+        hostId: 'local',
+        hostName: '本机',
+        isRemote: false,
+        workspaceId: 'ws-alpha',
+        workspaceName: 'alpha-feat',
+        terminalId: 't-alpha',
+        terminalHandle: 't-alpha',
+        sessionId: 'sess-alpha',
+        canFocus: true,
+        latestTool: {
+          tool: 'edit_file',
+          status: 'running',
+          inputSummary: 'path=src/panel.tsx',
+          durationMs: null,
+          startedAt: NOW - 1_500
+        },
+        progress: null,
+        updatedAt: NOW - 1_500
+      }
+    ],
+    recentTools: [
+      {
+        id: 'call:tool-detail-1',
+        callId: 'tool-detail-1',
+        agent: 'codex',
+        workspaceId: 'ws-alpha',
+        workspaceName: 'alpha-feat',
+        projectName: 'Alpha Web',
+        terminalId: 't-alpha',
+        tool: 'edit_file',
+        inputSummary: 'path=src/panel.tsx',
+        outputSummary: null,
+        status: 'running',
+        startedAt: NOW - 1_500,
+        finishedAt: null,
+        durationMs: null
+      }
+    ]
+  }
+
+  const host = mockHost({
+    requests: {
+      'monitor.getSnapshot': () => snapshot,
+      'monitor.getTaskDetail': (input) => {
+        detailCalls.push(input as unknown as Record<string, unknown>)
+        return taskDetail
+      },
+      'monitor.focusTask': (input) => {
+        focusCalls.push(input as unknown as Record<string, unknown>)
+        if (input.preferWorkspace) {
+          return {
+            ok: true,
+            workspaceOpened: true,
+            terminalFocused: false,
+            message: `已打开工作区「${input.workspaceName}」`
+          }
+        }
+        if (input.terminalHandle === 'orca_session_id:47cce41b-f94a-42da-9e66-2ab68a81691a') {
+          return {
+            ok: false,
+            workspaceOpened: false,
+            terminalFocused: false,
+            message: '切换对话失败：对应对话句柄已失效，请刷新后重试'
+          }
+        }
+        return {
+          ok: true,
+          workspaceOpened: false,
+          terminalFocused: true,
+          switchedViaCli: true,
+          message: '已跳转到对应对话'
+        }
+      }
+    }
+  })
+
+  view = await mount(panel, { host })
+
+  // 1. In 监控中 tab, Bot task card renders determinate Progress bar + source badge + 3 action buttons
+  assert.ok(view.find({ text: '升级全局 Agent 总览至 v0.3' }))
+  assert.ok(view.find({ text: 'Agent 实时代办' }))
+  assert.ok(view.find({ text: /当前步骤：构建独立任务详情页 · 3\/5 步/ }))
+
+  // 2. Click "打开工作区" on Bot task card -> triggers preferWorkspace: true and shows success feedback
+  await view.press({ testId: 'mon-active-bot:item-100:workspace' })
+  assert.equal(focusCalls.length, 1)
+  assert.equal(focusCalls[0].preferWorkspace, true)
+  assert.equal(focusCalls[0].workspaceId, 'ws-alpha')
+  assert.ok(view.find({ text: /已打开工作区「alpha-feat」/ }))
+
+  // 3. Click "跳转对话" on Bot task card -> triggers terminalHandle and shows failure feedback clearly (never silent)
+  await view.press({ testId: 'mon-active-bot:item-100:chat' })
+  assert.equal(focusCalls.length, 2)
+  assert.equal(focusCalls[1].terminalHandle, 'orca_session_id:47cce41b-f94a-42da-9e66-2ab68a81691a')
+  assert.ok(view.find({ text: /句柄已失效/ }))
+
+  // 4. Switch to 任务卡 tab and verify cancelled item shows explicit cancelled text without misleading bar
+  await view.select({ label: '状态视图' }, 'tasks')
+  assert.ok(view.find({ text: '已取消的旧方案' }))
+  assert.ok(view.find({ text: /已取消 · 该任务已停止推进/ }))
+
+  // 5. Click "查看详情" -> enters dedicated Task Detail Page
+  await view.press({ testId: 'tab-bot:item-100:detail' })
+  assert.equal(detailCalls.length, 1)
+  assert.equal(detailCalls[0].number, 100)
+  assert.equal(detailCalls[0].botName, 'Leeonn')
+
+  assert.ok(view.find({ text: '代办项清单' }))
+  assert.ok(view.find({ text: '✅ 实测 item show JSON' }))
+  assert.ok(view.find({ text: '🔄 构建独立任务详情页' }))
+  assert.ok(view.find({ text: '⏳ 运行全量单测与 check' }))
+  assert.ok(view.find({ text: /主人要求给每张任务卡加进度条/ }))
+  assert.ok(view.find({ text: '关联活跃 Agent' }))
+  assert.ok(view.find({ text: '完整进展时间线' }))
+  assert.ok(view.find({ text: /已将跳转对话和打开工作区需求一并纳入 v0\.3\.0/ }))
+
+  // 6. Click "打开工作区" inside Task Detail Page
+  await view.press({ testId: 'detail:open-workspace' })
+  assert.equal(focusCalls.length, 3)
+  assert.equal(focusCalls[2].preferWorkspace, true)
+
+  // 7. Click "← 返回总览" -> returns cleanly to the previous 'tasks' tab!
+  await view.press({ testId: 'detail:back' })
+  assert.equal(view.valueOf({ label: '状态视图' }), 'tasks')
+  assert.ok(view.find({ text: '已取消的旧方案' }))
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])

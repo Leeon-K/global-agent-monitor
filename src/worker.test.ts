@@ -898,3 +898,576 @@ test('regression #2: downgrades stale listSessions running:true when realtime so
   assert.equal(snapshot.counts.working, 0)
   await worker.deactivate()
 })
+
+test('v0.3: getTaskDetail caches/refreshes item show, correlates live agent todo across turn end, and resolves Bot item workspaces', async () => {
+  let showCalls = 0
+  setOrcaCliCollectorOverride({
+    ...emptyCliCollector({
+      botItems: [
+        {
+          uid: 'item-100',
+          number: 100,
+          botId: 'bot-leeonn',
+          botName: 'Leeonn',
+          title: '升级全局 Agent 总览 v0.3',
+          status: 'in_progress',
+          doneMeans: '完成任务卡进度条与独立详情页',
+          question: null,
+          waitReason: null,
+          chatId: '47cce41b-f94a-42da-9e66-2ab68a81691a',
+          chatHandle: 'orca_session_id:47cce41b-f94a-42da-9e66-2ab68a81691a',
+          chatTitle: 'Compare Deepseek Harness And Orca',
+          dispatchCount: 1,
+          activeDispatchCount: 1,
+          links: [
+            {
+              kind: 'dispatch',
+              ref: 'ctx_v03',
+              title: '实现侧边栏组件',
+              state: 'working',
+              agent: 'claude'
+            }
+          ],
+          updatedAt: NOW - 1_000,
+          createdAt: NOW - 60_000,
+          closedAt: null
+        },
+        {
+          uid: 'item-99-done',
+          number: 99,
+          botId: 'bot-leeonn',
+          botName: 'Leeonn',
+          title: '历史已结项任务（同对话）',
+          status: 'done',
+          doneMeans: '已完成验收',
+          question: null,
+          waitReason: null,
+          chatId: '47cce41b-f94a-42da-9e66-2ab68a81691a',
+          chatHandle: 'orca_session_id:47cce41b-f94a-42da-9e66-2ab68a81691a',
+          chatTitle: 'Compare Deepseek Harness And Orca',
+          dispatchCount: 0,
+          activeDispatchCount: 0,
+          links: [],
+          updatedAt: NOW - 500_000,
+          createdAt: NOW - 600_000,
+          closedAt: NOW - 500_000
+        }
+      ],
+      botWorks: [
+        {
+          id: 'work-1',
+          botName: 'Leeonn',
+          dispatchId: 'ctx_v03',
+          title: '实现侧边栏组件',
+          agent: 'claude',
+          state: 'working',
+          workspace: 'alpha-feat-ui',
+          server: null,
+          startedAt: NOW - 60_000,
+          sourceTitle: 'Compare Deepseek Harness And Orca'
+        }
+      ]
+    }),
+    async showBotItem(id) {
+      showCalls += 1
+      if (Number(id) === 100) {
+        return {
+          ok: true,
+          detail: {
+            item: {
+              uid: 'item-100',
+              number: 100,
+              botId: 'bot-leeonn',
+              botName: 'Leeonn',
+              title: '升级全局 Agent 总览 v0.3',
+              status: 'in_progress',
+              description: '任务背景说明',
+              doneMeans: '完成任务卡进度条与独立详情页',
+              question: null,
+              waitReason: null,
+              chatId: '47cce41b-f94a-42da-9e66-2ab68a81691a',
+              chatHandle: 'orca_session_id:47cce41b-f94a-42da-9e66-2ab68a81691a',
+              chatTitle: 'Compare Deepseek Harness And Orca',
+              dispatchCount: 1,
+              activeDispatchCount: 1,
+              links: [
+                {
+                  kind: 'dispatch',
+                  ref: 'ctx_v03',
+                  title: '实现侧边栏组件',
+                  state: 'working',
+                  agent: 'claude',
+                  startedAt: NOW - 60_000
+                }
+              ],
+              updatedAt: NOW - 1_000,
+              createdAt: NOW - 60_000,
+              closedAt: null
+            },
+            fullDescription: '完整任务背景说明（不截断）',
+            fullDoneMeans: '完成任务卡进度条与独立详情页并跑通全量验证',
+            fullQuestion: null,
+            questionOptions: [],
+            fullWaitReason: null,
+            fullCloseNote: null,
+            events: [
+              {
+                id: 'e1',
+                kind: 'made',
+                actorKind: 'bot',
+                actorName: 'Leeonn',
+                summary: '创建任务卡',
+                body: null,
+                at: NOW - 60_000
+              },
+              {
+                id: 'e2',
+                kind: 'commented',
+                actorKind: 'bot',
+                actorName: 'Leeonn',
+                summary: '进展备注',
+                body: '- [x] 完成协议扩展\n- [ ] 实现详情页',
+                at: NOW - 5_000
+              }
+            ]
+          }
+        }
+      }
+      return { ok: false, error: '未找到目标条目' }
+    }
+  })
+
+  // Include a Bot folder workspace for Leeonn so item-99-done resolves to Bot folder fallback
+  const host = mockHost({
+    results: {
+      'project.list': {
+        projects: [
+          {
+            id: 'proj-alpha',
+            name: 'Alpha Web',
+            kind: 'git',
+            hostId: 'local',
+            path: '/Users/dev/code/alpha'
+          }
+        ],
+        truncated: false
+      },
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'ws-alpha-feat',
+            kind: 'worktree',
+            name: 'alpha-feat-ui',
+            project: 'Alpha Web',
+            projectId: 'proj-alpha',
+            path: '/Users/dev/code/alpha-wt/feat-ui',
+            branch: 'feat/ui',
+            hostId: 'local',
+            status: { state: 'working', unread: false, terminalCount: 1, lastActivityAt: NOW - 10_000 }
+          },
+          {
+            id: 'folder:leeonn',
+            kind: 'folder',
+            name: 'Leeonn',
+            project: 'Bots',
+            projectId: null,
+            path: '/Users/leeon/.orca/bots/leeonn',
+            branch: null,
+            hostId: 'local',
+            status: { state: 'done', unread: false, terminalCount: 0, lastActivityAt: NOW - 20_000 }
+          }
+        ],
+        truncated: false
+      },
+      'workspace.readContext': null,
+      'terminal.list': { terminals: [{ id: 'term-alpha-feat', title: 'Claude · UI' }], truncated: false },
+      'agents.list': (params?: { workspaceId?: string }) => {
+        if (params?.workspaceId === 'ws-alpha-feat') {
+          return {
+            agents: [
+              {
+                terminalId: 'term-alpha-feat',
+                title: '实现侧边栏组件',
+                agent: 'claude',
+                state: 'working',
+                stateStartedAt: NOW - 30_000,
+                sessionId: 'sess-alpha-working'
+              }
+            ]
+          }
+        }
+        return { agents: [] }
+      },
+      'agent.listSessions': { sessions: [], truncated: false },
+      'automation.list': { automations: [], truncated: false },
+      'workspace.open': { opened: true },
+      'statusBar.update': { ok: true }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  let snapshot = await worker.request('monitor.getSnapshot', { forceRefresh: true })
+
+  // Active item #100 prefetched item-checklist progress (50%) and resolved project worktree workspace
+  const item100Initial = snapshot.botItems.find((b) => b.number === 100)
+  assert.ok(item100Initial)
+  assert.equal(item100Initial.progress?.source, 'item-checklist')
+  assert.equal(item100Initial.progress?.percent, 50)
+  assert.equal(item100Initial.workspaceId, 'ws-alpha-feat')
+  assert.equal(item100Initial.workspaceName, 'alpha-feat-ui')
+
+  // Closed item #99 in SAME chat does NOT inherit live progress, shows 100% done, and falls back to Leeonn folder workspace!
+  const item99 = snapshot.botItems.find((b) => b.number === 99)
+  assert.ok(item99)
+  assert.equal(item99.progress?.source, 'phase')
+  assert.equal(item99.progress?.percent, 100)
+  assert.equal(item99.workspaceId, 'folder:leeonn')
+  assert.equal(item99.workspaceName, 'Leeonn')
+
+  // Fire live Agent TodoWrite hook -> upgrades item #100 to Priority 1 (`agent-todo`, 75%)
+  await worker.hooks.fire('agent.tool.before', {
+    agent: 'claude',
+    workspaceId: 'ws-alpha-feat',
+    terminalId: 'term-alpha-feat',
+    tool: 'TodoWrite',
+    input: {
+      todos: [
+        { content: '扩展协议', status: 'completed' },
+        { content: '采集详情', status: 'completed' },
+        { content: '渲染详情页', status: 'completed' },
+        { content: '运行验证', status: 'in_progress' }
+      ]
+    },
+    callId: 'call-todo-v03'
+  })
+
+  snapshot = await worker.request('monitor.getSnapshot')
+  const item100Live = snapshot.botItems.find((b) => b.number === 100)
+  assert.equal(item100Live?.progress?.source, 'agent-todo')
+  assert.equal(item100Live?.progress?.percent, 75)
+  assert.equal(item100Live?.progress?.currentStepTitle, '运行验证')
+
+  // Even after the turn finishes (working -> idle), recentProgressIndex retains latest agent-todo for item #100!
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-alpha-feat',
+    workspaceListId: 'ws-alpha-feat',
+    paneKey: 'pane-feat',
+    terminalId: 'term-alpha-feat',
+    state: 'done',
+    receivedAt: NOW + 1_000
+  })
+
+  const detailCached = await worker.request('monitor.getTaskDetail', {
+    botName: 'Leeonn',
+    number: 100
+  })
+  assert.equal(detailCached.ok, true)
+  assert.equal(detailCached.fromCache, true)
+  assert.equal(detailCached.item.progress?.source, 'agent-todo')
+  assert.equal(detailCached.item.progress?.percent, 75)
+  assert.equal(detailCached.fullDescription, '完整任务背景说明（不截断）')
+  assert.equal(detailCached.events.length, 2)
+  assert.equal(detailCached.events[0].id, 'e2') // newest first!
+  assert.equal(detailCached.linkedAgents.length, 1)
+  assert.equal(detailCached.recentTools.length, 1)
+
+  const prevShowCalls = showCalls
+  const detailForced = await worker.request('monitor.getTaskDetail', {
+    botName: 'Leeonn',
+    number: 100,
+    forceRefresh: true
+  })
+  assert.equal(detailForced.fromCache, false)
+  assert.equal(showCalls, prevShowCalls + 1)
+
+  // Missing item degrades gracefully with ok: false and Chinese error
+  const missingDetail = await worker.request('monitor.getTaskDetail', {
+    botName: 'Leeonn',
+    number: 404
+  })
+  assert.equal(missingDetail.ok, false)
+  assert.match(missingDetail.error ?? '', /未找到/)
+
+  await worker.deactivate()
+})
+
+test('v0.3: focusTask follows local terminal.focus -> CLI terminal switch -> workspace.open chain, remote switch, and preferWorkspace', async () => {
+  const switchCalls: { terminalHandle: string; environment?: string | null }[] = []
+  setOrcaCliCollectorOverride({
+    ...emptyCliCollector(),
+    async switchTerminal(params) {
+      switchCalls.push(params)
+      if (params.terminalHandle === 'orca_session_id:fail-cli') {
+        return { ok: false, errorCode: 'terminal_handle_stale', errorMessage: '对应对话句柄已失效' }
+      }
+      return { ok: true }
+    }
+  })
+
+  const host = mockHost({
+    results: {
+      'project.list': { projects: [], truncated: false },
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'ws-local',
+            kind: 'worktree',
+            name: 'main',
+            project: 'demo',
+            projectId: null,
+            path: '/Users/dev/demo',
+            branch: 'main',
+            hostId: 'local',
+            status: { state: 'working', unread: false, terminalCount: 1, lastActivityAt: NOW }
+          }
+        ],
+        truncated: false
+      },
+      'workspace.readContext': null,
+      'terminal.list': { terminals: [], truncated: false },
+      'agents.list': { agents: [] },
+      'agent.listSessions': { sessions: [], truncated: false },
+      'automation.list': { automations: [], truncated: false },
+      'workspace.open': { opened: true },
+      'terminal.focus': () => ({ focused: false }),
+      'statusBar.update': { ok: true }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  await worker.request('monitor.getSnapshot', { forceRefresh: true })
+
+  // 1. Local terminal.focus returns focused: false -> falls back to `orca terminal switch`
+  const localFallbackRes = await worker.request('monitor.focusTask', {
+    workspaceId: 'ws-local',
+    terminalId: 'term_123',
+    terminalHandle: 'term_123',
+    isRemote: false
+  })
+  assert.equal(localFallbackRes.ok, true)
+  assert.equal(localFallbackRes.switchedViaCli, true)
+  assert.deepEqual(switchCalls[0], { terminalHandle: 'term_123' })
+
+  // 2. Local Bot chat handle -> CLI switch fails -> falls back to workspace.open
+  const cliFailFallback = await worker.request('monitor.focusTask', {
+    workspaceId: 'ws-local',
+    terminalId: null,
+    terminalHandle: 'orca_session_id:fail-cli',
+    isRemote: false
+  })
+  assert.equal(cliFailFallback.ok, true)
+  assert.equal(cliFailFallback.workspaceOpened, true)
+  assert.equal(cliFailFallback.terminalFocused, false)
+  assert.match(cliFailFallback.message ?? '', /已切换到对应工作区/)
+
+  // 3. Remote conversation switch passes `--environment h800-lck`
+  const remoteSwitchRes = await worker.request('monitor.focusTask', {
+    workspaceId: 'wt-h800',
+    terminalId: null,
+    terminalHandle: 'orca_session_id:a589c785-a3c0-42fa-b51b-82e0b3378a96',
+    hostName: 'h800-lck',
+    workspaceName: 'staging',
+    isRemote: true
+  })
+  assert.equal(remoteSwitchRes.ok, true)
+  assert.equal(remoteSwitchRes.switchedViaCli, true)
+  assert.deepEqual(switchCalls[2], {
+    terminalHandle: 'orca_session_id:a589c785-a3c0-42fa-b51b-82e0b3378a96',
+    environment: 'h800-lck'
+  })
+
+  // 4. Bot task card "打开工作区" (`preferWorkspace: true`) opens local workspace directly without CLI switch
+  const beforeSwitchCount = switchCalls.length
+  const openWsRes = await worker.request('monitor.focusTask', {
+    workspaceId: 'ws-local',
+    workspaceName: 'main',
+    isRemote: false,
+    preferWorkspace: true
+  })
+  assert.equal(openWsRes.ok, true)
+  assert.equal(openWsRes.workspaceOpened, true)
+  assert.equal(switchCalls.length, beforeSwitchCount)
+  assert.match(openWsRes.message ?? '', /已打开工作区「main」/)
+
+  // 5. Remote Bot task card "打开工作区" falls back to remote chat handle switch when available
+  const remoteWsRes = await worker.request('monitor.focusTask', {
+    workspaceId: 'wt-h800-remote',
+    terminalHandle: 'orca_session_id:remote-ws-chat',
+    hostName: 'h800-lck',
+    workspaceName: 'staging',
+    isRemote: true,
+    preferWorkspace: true
+  })
+  assert.equal(remoteWsRes.ok, true)
+  assert.equal(remoteWsRes.switchedViaCli, true)
+  assert.match(remoteWsRes.message ?? '', /h800-lck/)
+
+  await worker.deactivate()
+})
+
+test('v0.3 regression: deduplicates restarted dual-session working cards with same host, workspacePath, agent, and title while keeping distinct titles', async () => {
+  setOrcaCliCollectorOverride(
+    emptyCliCollector({
+      agents: [
+        {
+          key: 'cli:local:old-session-before-restart',
+          hostId: 'local',
+          hostName: '本机',
+          isRemote: false,
+          worktreeId: 'folder:leeonn',
+          repoName: 'Bots',
+          workspaceName: 'Leeonn',
+          workspaceKind: 'folder',
+          path: '/Users/leeon/.orca/bots/leeonn/',
+          branch: null,
+          botName: 'Leeonn',
+          paneKey: 'structured-agent-session-old-session-1111:inner-old-1111',
+          terminalId: null,
+          terminalHandle: 'orca_session_id:old-session-1111',
+          sessionId: 'old-session-1111',
+          agent: 'antigravity',
+          title: 'Compare Deepseek Harness And Orca',
+          taskTitle: null,
+          alternateTitles: ['Compare Deepseek Harness And Orca'],
+          state: 'working',
+          outcome: null,
+          startedAt: NOW - 120_000,
+          updatedAt: NOW - 60_000,
+          unread: false,
+          lastAsked: '旧重启前的提问',
+          lastSaid: null,
+          toolName: null,
+          toolInputSummary: null
+        },
+        {
+          key: 'cli:local:distinct-session-2',
+          hostId: 'local',
+          hostName: '本机',
+          isRemote: false,
+          worktreeId: 'folder:leeonn',
+          repoName: 'Bots',
+          workspaceName: 'Leeonn',
+          workspaceKind: 'folder',
+          path: '/Users/leeon/.orca/bots/leeonn',
+          branch: null,
+          botName: 'Leeonn',
+          paneKey: 'structured-agent-session-distinct-2222:inner-2222',
+          terminalId: null,
+          terminalHandle: 'orca_session_id:distinct-2222',
+          sessionId: 'distinct-2222',
+          agent: 'antigravity',
+          title: '另一个并行独立对话',
+          taskTitle: null,
+          alternateTitles: ['另一个并行独立对话'],
+          state: 'working',
+          outcome: null,
+          startedAt: NOW - 20_000,
+          updatedAt: NOW - 3_000,
+          unread: false,
+          lastAsked: '并行讨论其他话题',
+          lastSaid: null,
+          toolName: null,
+          toolInputSummary: null
+        }
+      ]
+    })
+  )
+
+  const host = mockHost({
+    results: {
+      'project.list': { projects: [], truncated: false },
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'folder:leeonn',
+            kind: 'folder',
+            name: 'Leeonn',
+            project: 'Bots',
+            projectId: null,
+            path: '/Users/leeon/.orca/bots/leeonn',
+            branch: null,
+            hostId: 'local',
+            status: { state: 'working', unread: true, terminalCount: 0, lastActivityAt: NOW - 1_000 }
+          }
+        ],
+        truncated: false
+      },
+      'workspace.readContext': null,
+      'terminal.list': { terminals: [], truncated: false },
+      'agents.list': {
+        agents: [
+          {
+            // Old sessionId still reported as working alongside new sessionId after restart
+            terminalId: null,
+            title: 'Compare Deepseek Harness And Orca',
+            agent: 'antigravity',
+            state: 'working',
+            stateStartedAt: NOW - 120_000,
+            sessionId: 'old-session-1111'
+          },
+          {
+            // New sessionId after Orca restart! Same workspace, agent, and title!
+            terminalId: null,
+            title: 'Compare Deepseek Harness And Orca',
+            agent: 'antigravity',
+            state: 'working',
+            stateStartedAt: NOW - 5_000,
+            sessionId: 'new-session-9999'
+          }
+        ]
+      },
+      'agent.listSessions': {
+        sessions: [
+          {
+            sessionId: 'old-session-1111',
+            agent: 'antigravity',
+            title: 'Compare Deepseek Harness And Orca',
+            workspaceId: 'folder:leeonn',
+            hostId: 'local',
+            branch: null,
+            createdAt: NOW - 120_000,
+            updatedAt: NOW - 60_000,
+            messageCount: 42,
+            totalTokens: 88_000,
+            running: true
+          },
+          {
+            sessionId: 'new-session-9999',
+            agent: 'antigravity',
+            title: 'Compare Deepseek Harness And Orca',
+            workspaceId: 'folder:leeonn',
+            hostId: 'local',
+            branch: null,
+            createdAt: NOW - 10_000,
+            updatedAt: NOW - 1_000,
+            messageCount: 12,
+            totalTokens: 15_000,
+            running: true
+          }
+        ],
+        truncated: false
+      },
+      'automation.list': { automations: [], truncated: false },
+      'statusBar.update': { ok: true }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  const snapshot = await worker.request('monitor.getSnapshot', { forceRefresh: true })
+
+  const compareCards = snapshot.tasks.filter(
+    (t) => t.title === 'Compare Deepseek Harness And Orca' && t.state === 'working'
+  )
+  // Deduplicated into exactly ONE working card, preserving max messageCount/totalTokens & unread!
+  assert.equal(compareCards.length, 1)
+  assert.equal(compareCards[0].messageCount, 42)
+  assert.equal(compareCards[0].totalTokens, 88_000)
+  assert.equal(compareCards[0].unread, true)
+
+  // Distinct title in same workspace is NOT merged
+  const distinctCards = snapshot.tasks.filter((t) => t.title === '另一个并行独立对话')
+  assert.equal(distinctCards.length, 1)
+  assert.equal(snapshot.counts.working, 2)
+
+  await worker.deactivate()
+})

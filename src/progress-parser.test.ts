@@ -1,8 +1,11 @@
 import { assert, test } from 'orca/testing'
 import {
+  buildProgressFromDispatches,
   classifyToolCategory,
+  computeBotItemProgress,
   createEmptyToolBreakdown,
   createIncrementalTaskState,
+  extractChecklistFromTexts,
   formatToolBreakdown,
   parseProgressFromToolCall,
   recordToolInBreakdown
@@ -191,4 +194,130 @@ test('classifies tools and formats tool breakdown summary', () => {
   breakdown = recordToolInBreakdown(breakdown, 'Bash')
   assert.deepEqual(breakdown, { read: 2, edit: 1, command: 1, other: 0, total: 4 })
   assert.equal(formatToolBreakdown(breakdown), '读 2 · 改 1 · 命令 1')
+})
+
+test('extracts Markdown checklists across texts and updates step statuses chronologically', () => {
+  const steps = extractChecklistFromTexts([
+    '任务计划：\n- [ ] 设计协议\n- [ ] 实现 Worker\n- [ ] 补齐测试',
+    '最新进展：\n- [x] 设计协议\n- [~] 实现 Worker'
+  ])
+  assert.deepEqual(
+    steps.map((s) => [s.title, s.status]),
+    [
+      ['设计协议', 'completed'],
+      ['实现 Worker', 'in_progress'],
+      ['补齐测试', 'pending']
+    ]
+  )
+})
+
+test('computes 4-tier Bot item progress: agent-todo > item-checklist > dispatches > phase fallback', () => {
+  // Priority 1: Live Agent todo overrides checklist & dispatches
+  const p1 = computeBotItemProgress({
+    status: 'in_progress',
+    agentProgress: {
+      sourceTool: 'update_steps',
+      completedCount: 3,
+      totalCount: 5,
+      percent: 60,
+      currentStepTitle: '实现独立任务详情页',
+      steps: [
+        { title: '步骤 1', status: 'completed' },
+        { title: '步骤 2', status: 'completed' },
+        { title: '步骤 3', status: 'completed' },
+        { title: '实现独立任务详情页', status: 'in_progress' },
+        { title: '步骤 5', status: 'pending' }
+      ],
+      updatedAt: NOW
+    },
+    checklistTexts: ['- [x] 清单 A\n- [ ] 清单 B'],
+    links: [
+      { kind: 'dispatch', ref: 'd1', title: '子任务 1', state: 'completed', agent: 'codex' },
+      { kind: 'dispatch', ref: 'd2', title: '子任务 2', state: 'working', agent: 'claude' }
+    ]
+  })
+  assert.equal(p1.mode, 'steps')
+  assert.equal(p1.source, 'agent-todo')
+  assert.equal(p1.percent, 60)
+  assert.equal(p1.completedCount, 3)
+  assert.equal(p1.totalCount, 5)
+  assert.match(p1.summary, /实现独立任务详情页/)
+
+  // Priority 2: Markdown checklist (>= 2 items) overrides dispatches
+  const p2 = computeBotItemProgress({
+    status: 'in_progress',
+    checklistTexts: ['- [x] 核对字段\n- [x] 完成解析\n- [ ] 渲染面板\n- [ ] 运行校验'],
+    links: [
+      { kind: 'dispatch', ref: 'd1', title: '子任务 1', state: 'completed', agent: 'codex' },
+      { kind: 'dispatch', ref: 'd2', title: '子任务 2', state: 'working', agent: 'claude' }
+    ]
+  })
+  assert.equal(p2.mode, 'steps')
+  assert.equal(p2.source, 'item-checklist')
+  assert.equal(p2.percent, 50)
+  assert.equal(p2.completedCount, 2)
+  assert.equal(p2.totalCount, 4)
+
+  // Priority 3: Multiple non-stopped dispatches (excludes stopped retries)
+  const disp = buildProgressFromDispatches([
+    { kind: 'dispatch', ref: 'd-old', title: '旧重试任务', state: 'stopped', agent: 'codex' },
+    { kind: 'dispatch', ref: 'd1', title: '前端改造', state: 'completed', agent: 'antigravity' },
+    { kind: 'dispatch', ref: 'd2', title: '后端采集', state: 'completed', agent: 'antigravity' },
+    { kind: 'dispatch', ref: 'd3', title: '集成验收', state: 'working', agent: 'claude' }
+  ])
+  assert.ok(disp)
+  assert.equal(disp.source, 'dispatches')
+  assert.equal(disp.completedCount, 2)
+  assert.equal(disp.totalCount, 3)
+  assert.equal(disp.percent, 67)
+  assert.match(disp.label, /关联执行 2\/3 完成 \(67%\)/)
+
+  const p3 = computeBotItemProgress({
+    status: 'in_progress',
+    checklistTexts: ['- [ ] 仅 1 条不触发 checklist'],
+    links: [
+      { kind: 'dispatch', ref: 'd-old', title: '旧重试任务', state: 'stopped', agent: 'codex' },
+      { kind: 'dispatch', ref: 'd1', title: '模块 A', state: 'completed', agent: 'codex' },
+      { kind: 'dispatch', ref: 'd2', title: '模块 B', state: 'working', agent: 'claude' }
+    ]
+  })
+  assert.equal(p3.source, 'dispatches')
+  assert.equal(p3.percent, 50)
+
+  // Priority 4: Phase status fallbacks
+  const pDone = computeBotItemProgress({ status: 'done' })
+  assert.equal(pDone.mode, 'phase')
+  assert.equal(pDone.percent, 100)
+  assert.match(pDone.label, /已结项/)
+
+  const pCancel = computeBotItemProgress({ status: 'cancelled' })
+  assert.equal(pCancel.mode, 'cancelled')
+  assert.equal(pCancel.percent, null)
+
+  const pNeeds = computeBotItemProgress({ status: 'needs_you' })
+  assert.equal(pNeeds.mode, 'phase')
+  assert.equal(pNeeds.percent, 85)
+
+  const pWait = computeBotItemProgress({ status: 'waiting', waitReason: '等待 H800 压测结束' })
+  assert.equal(pWait.mode, 'phase')
+  assert.equal(pWait.percent, 50)
+  assert.match(pWait.summary, /H800/)
+
+  const pProg = computeBotItemProgress({
+    status: 'in_progress',
+    activeAgentTool: {
+      tool: 'edit_file',
+      status: 'running',
+      inputSummary: 'path=src/panel.tsx',
+      durationMs: null,
+      startedAt: NOW
+    }
+  })
+  assert.equal(pProg.mode, 'indeterminate')
+  assert.equal(pProg.percent, null)
+  assert.match(pProg.label, /edit_file/)
+
+  const pPlan = computeBotItemProgress({ status: 'planned' })
+  assert.equal(pPlan.mode, 'phase')
+  assert.equal(pPlan.percent, 0)
 })

@@ -1,5 +1,14 @@
 import type { JsonValue } from 'orca/host'
-import type { StepStatus, TaskProgress, TaskStepItem, ToolBreakdown } from './protocol'
+import type {
+  BotItemLinkSummary,
+  BotItemProgress,
+  BotItemStatus,
+  StepStatus,
+  TaskProgress,
+  TaskStepItem,
+  TaskToolPreview,
+  ToolBreakdown
+} from './protocol'
 import { redactText, truncateText } from './utils'
 
 export type ToolCategory = 'read' | 'edit' | 'command' | 'other'
@@ -349,4 +358,324 @@ export function formatToolBreakdown(breakdown: ToolBreakdown | null | undefined)
   if (breakdown.command > 0) parts.push(`命令 ${breakdown.command}`)
   if (breakdown.other > 0) parts.push(`其他 ${breakdown.other}`)
   return parts.length > 0 ? parts.join(' · ') : `共 ${breakdown.total} 次`
+}
+
+const CHECKLIST_LINE_RE = /^\s*(?:[-*+]|\d+[.)])\s*\[([ xX✓✔~-])\]\s+(.+?)\s*$/
+
+function mapChecklistMark(mark: string): StepStatus {
+  switch (mark) {
+    case 'x':
+    case 'X':
+    case '✓':
+    case '✔':
+      return 'completed'
+    case '~':
+      return 'in_progress'
+    case '-':
+      return 'skipped'
+    default:
+      return 'pending'
+  }
+}
+
+/**
+ * Extract Markdown checklist items (`- [x] ...`, `- [ ] ...`, `1. [x] ...`) from a sequence
+ * of texts (ordered oldest -> newest, e.g. description -> doneMeans -> comments -> reports).
+ * Later occurrences with the same normalized title update the step's status in place.
+ */
+export function extractChecklistFromTexts(
+  texts: readonly (string | null | undefined)[]
+): TaskStepItem[] {
+  const byKey = new Map<string, TaskStepItem>()
+  const order: string[] = []
+
+  for (const rawText of texts) {
+    if (!rawText) continue
+    const lines = rawText.split(/\r?\n/)
+    for (const line of lines) {
+      const match = CHECKLIST_LINE_RE.exec(line)
+      if (!match) continue
+      const status = mapChecklistMark(match[1])
+      const title = truncateText(redactText(match[2]), 100)
+      if (!title) continue
+      const key = title.toLowerCase()
+      const existing = byKey.get(key)
+      if (existing) {
+        existing.status = status
+      } else {
+        byKey.set(key, { title, status })
+        order.push(key)
+      }
+    }
+  }
+
+  return order.map((k) => byKey.get(k)!)
+}
+
+function isDispatchLink(link: BotItemLinkSummary): boolean {
+  return link.kind === 'dispatch' || link.kind === 'worker'
+}
+
+function isStoppedDispatchState(state: string | null | undefined): boolean {
+  if (!state) return false
+  const s = state.trim().toLowerCase()
+  return s === 'stopped' || s === 'cancelled' || s === 'canceled'
+}
+
+function mapDispatchStateToStepStatus(state: string | null | undefined): StepStatus {
+  const s = (state ?? '').trim().toLowerCase()
+  switch (s) {
+    case 'completed':
+    case 'done':
+    case 'succeeded':
+    case 'success':
+      return 'completed'
+    case 'working':
+    case 'running':
+    case 'active':
+    case 'ready':
+      return 'in_progress'
+    case 'failed':
+    case 'error':
+      return 'failed'
+    case 'stopped':
+    case 'cancelled':
+    case 'canceled':
+      return 'skipped'
+    default:
+      return 'pending'
+  }
+}
+
+/**
+ * Compute execution progress from non-stopped dispatch/worker links when a task item
+ * coordinates >= 2 active/completed dispatches.
+ */
+export function buildProgressFromDispatches(
+  links: readonly BotItemLinkSummary[],
+  updatedAt: number | null = null
+): BotItemProgress | null {
+  const effective = links.filter((l) => isDispatchLink(l) && !isStoppedDispatchState(l.state))
+  if (effective.length < 2) return null
+
+  const steps: TaskStepItem[] = effective.map((link, idx) => {
+    const labelBase = link.title || link.ref || `执行 #${idx + 1}`
+    const title = link.agent
+      ? truncateText(`[${link.agent}] ${labelBase}`, 100)
+      : truncateText(labelBase, 100)
+    return {
+      id: link.ref || `dispatch-${idx + 1}`,
+      title,
+      status: mapDispatchStateToStepStatus(link.state)
+    }
+  })
+
+  let completedCount = 0
+  let currentStepTitle: string | null = null
+  let firstPending: string | null = null
+  for (const step of steps) {
+    if (step.status === 'completed') completedCount += 1
+    else if (step.status === 'in_progress' && !currentStepTitle) currentStepTitle = step.title
+    else if (step.status === 'pending' && !firstPending) firstPending = step.title
+  }
+  const activeTitle = currentStepTitle ?? firstPending
+  const totalCount = steps.length
+  const percent = Math.max(0, Math.min(100, Math.round((completedCount / totalCount) * 100)))
+
+  return {
+    mode: 'steps',
+    source: 'dispatches',
+    sourceLabel: '关联执行',
+    percent,
+    completedCount,
+    totalCount,
+    label: `关联执行 ${completedCount}/${totalCount} 完成 (${percent}%)`,
+    summary: activeTitle
+      ? `执行中：${activeTitle} · ${completedCount}/${totalCount} 项`
+      : `关联执行 ${completedCount}/${totalCount} 项已完成`,
+    currentStepTitle: activeTitle,
+    steps,
+    updatedAt
+  }
+}
+
+export interface ComputeBotItemProgressParams {
+  status: BotItemStatus
+  waitReason?: string | null
+  links?: readonly BotItemLinkSummary[]
+  agentProgress?: TaskProgress | null
+  activeAgentTool?: TaskToolPreview | null
+  checklistTexts?: readonly (string | null | undefined)[]
+  updatedAt?: number | null
+}
+
+/**
+ * 4-tier real progress fusion for Bot task cards (never fabricates fake steps):
+ * 1. Live / cached Agent todo checklist (`agent-todo`)
+ * 2. Task card Markdown checklist across description / doneMeans / comments / reports (`item-checklist`, >= 2 items)
+ * 3. Multiple non-stopped linked dispatches (`dispatches`, >= 2 dispatches)
+ * 4. Phase status fallback (`phase`: done 100%, cancelled no bar, needs_you 85%, waiting 50%, in_progress indeterminate, planned 0%)
+ */
+export function computeBotItemProgress(params: ComputeBotItemProgressParams): BotItemProgress {
+  const updatedAt = params.updatedAt ?? null
+
+  if (params.status === 'cancelled') {
+    return {
+      mode: 'cancelled',
+      source: 'phase',
+      sourceLabel: '阶段状态',
+      percent: null,
+      completedCount: 0,
+      totalCount: 0,
+      label: '已取消',
+      summary: '该任务已取消，不再推进',
+      currentStepTitle: null,
+      steps: [],
+      updatedAt
+    }
+  }
+
+  // Priority 1: Live or recently cached Agent todo checklist
+  if (params.agentProgress && params.agentProgress.steps.length > 0) {
+    const p = params.agentProgress
+    return {
+      mode: 'steps',
+      source: 'agent-todo',
+      sourceLabel: 'Agent 实时代办',
+      percent: p.percent,
+      completedCount: p.completedCount,
+      totalCount: p.totalCount,
+      label: `已完成 ${p.completedCount}/${p.totalCount} 步 (${p.percent}%)`,
+      summary: p.currentStepTitle
+        ? `当前步骤：${p.currentStepTitle} · ${p.completedCount}/${p.totalCount} 步`
+        : `已完成 ${p.completedCount}/${p.totalCount} 步`,
+      currentStepTitle: p.currentStepTitle,
+      steps: p.steps,
+      updatedAt: p.updatedAt
+    }
+  }
+
+  // Priority 2: Markdown checklist in task description / doneMeans / comments / link reports (>= 2 items)
+  if (params.checklistTexts && params.checklistTexts.length > 0) {
+    const checklistSteps = extractChecklistFromTexts(params.checklistTexts)
+    if (checklistSteps.length >= 2) {
+      let completedCount = 0
+      let inProgressTitle: string | null = null
+      let firstPendingTitle: string | null = null
+      for (const step of checklistSteps) {
+        if (step.status === 'completed') completedCount += 1
+        else if (step.status === 'in_progress' && !inProgressTitle) inProgressTitle = step.title
+        else if (step.status === 'pending' && !firstPendingTitle) firstPendingTitle = step.title
+      }
+      const totalCount = checklistSteps.length
+      const percent = Math.max(0, Math.min(100, Math.round((completedCount / totalCount) * 100)))
+      const currentStepTitle = inProgressTitle ?? firstPendingTitle ?? null
+      return {
+        mode: 'steps',
+        source: 'item-checklist',
+        sourceLabel: '任务清单',
+        percent,
+        completedCount,
+        totalCount,
+        label: `任务清单 ${completedCount}/${totalCount} 项 (${percent}%)`,
+        summary: currentStepTitle
+          ? `待推进：${currentStepTitle} · ${completedCount}/${totalCount} 项`
+          : `任务清单已完成 ${completedCount}/${totalCount} 项`,
+        currentStepTitle,
+        steps: checklistSteps,
+        updatedAt
+      }
+    }
+  }
+
+  // Priority 3: Multiple linked Worker / Dispatch executions
+  if (params.links && params.links.length > 0) {
+    const dispatchProgress = buildProgressFromDispatches(params.links, updatedAt)
+    if (dispatchProgress) {
+      return dispatchProgress
+    }
+  }
+
+  // Priority 4: Phase status fallback
+  switch (params.status) {
+    case 'done':
+      return {
+        mode: 'phase',
+        source: 'phase',
+        sourceLabel: '阶段状态',
+        percent: 100,
+        completedCount: 1,
+        totalCount: 1,
+        label: '已结项 · 100%',
+        summary: '已结项 · 验收完成',
+        currentStepTitle: null,
+        steps: [],
+        updatedAt
+      }
+    case 'needs_you':
+      return {
+        mode: 'phase',
+        source: 'phase',
+        sourceLabel: '阶段状态',
+        percent: 85,
+        completedCount: 0,
+        totalCount: 0,
+        label: '待你拍板 · 85%',
+        summary: '待你拍板 · 等待确认后收口',
+        currentStepTitle: null,
+        steps: [],
+        updatedAt
+      }
+    case 'waiting': {
+      const waitSummary = params.waitReason
+        ? `外部等待中 · ${truncateText(params.waitReason, 56)}`
+        : '外部等待中 · 等待触发条件满足'
+      return {
+        mode: 'phase',
+        source: 'phase',
+        sourceLabel: '阶段状态',
+        percent: 50,
+        completedCount: 0,
+        totalCount: 0,
+        label: '外部等待中 · 50%',
+        summary: waitSummary,
+        currentStepTitle: null,
+        steps: [],
+        updatedAt
+      }
+    }
+    case 'in_progress': {
+      const tool = params.activeAgentTool
+      return {
+        mode: 'indeterminate',
+        source: 'phase',
+        sourceLabel: '阶段状态',
+        percent: null,
+        completedCount: 0,
+        totalCount: 0,
+        label: tool ? `推进中 · 正在调用 ${tool.tool}` : '推进中 · 暂无显式代办清单',
+        summary: tool
+          ? `关联 Agent 调用中：${tool.tool}（${truncateText(tool.inputSummary, 48)}）`
+          : '推进中 · 暂无显式代办清单',
+        currentStepTitle: null,
+        steps: [],
+        updatedAt
+      }
+    }
+    case 'planned':
+    default:
+      return {
+        mode: 'phase',
+        source: 'phase',
+        sourceLabel: '阶段状态',
+        percent: 0,
+        completedCount: 0,
+        totalCount: 0,
+        label: '待开始 · 0%',
+        summary: '待开始 · 0%',
+        currentStepTitle: null,
+        steps: [],
+        updatedAt
+      }
+  }
 }

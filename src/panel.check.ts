@@ -1,5 +1,5 @@
 import { defineCheck } from 'orca/testing'
-import type { MonitorSnapshot } from './protocol'
+import type { MonitorSnapshot, TaskDetailPayload } from './protocol'
 
 const BASE_TIME = Date.now()
 
@@ -49,12 +49,13 @@ const monitoringProgressSnapshot: MonitorSnapshot = {
       isRemote: false,
       botName: null,
       terminalId: 'term-monitor',
-      terminalTitle: 'Antigravity · v0.2',
+      terminalHandle: 'term-monitor',
+      terminalTitle: 'Antigravity · v0.3',
       paneKey: 'pane-1',
-      sessionId: 'sess-v02',
+      sessionId: 'sess-v03',
       agent: 'antigravity',
-      title: '升级全局 Agent 总览至 v0.2',
-      taskTitle: '升级全局 Agent 总览至 v0.2',
+      title: '升级全局 Agent 总览至 v0.3',
+      taskTitle: '升级全局 Agent 总览至 v0.3',
       state: 'working',
       outcome: null,
       startedAt: BASE_TIME - 120_000,
@@ -68,7 +69,7 @@ const monitoringProgressSnapshot: MonitorSnapshot = {
       canResume: false,
       messageCount: 16,
       totalTokens: 32_500,
-      lastAsked: '按方案 A 升级插件，增加进度条、跨主机和 Bot 任务卡',
+      lastAsked: '升级插件至 v0.3，增加任务卡进度条、独立详情页和一键跳转对话/工作区',
       lastSaid: null,
       latestTool: {
         tool: 'edit_file',
@@ -82,12 +83,12 @@ const monitoringProgressSnapshot: MonitorSnapshot = {
         completedCount: 3,
         totalCount: 5,
         percent: 60,
-        currentStepTitle: '重构右侧面板 UI 与进度条组件',
+        currentStepTitle: '实现独立任务详情页与跳转按钮',
         steps: [
-          { title: '实测 orca CLI JSON 结构', status: 'completed' },
-          { title: '实现步骤工具解析器', status: 'completed' },
-          { title: '实现跨主机并发采集模块', status: 'completed' },
-          { title: '重构右侧面板 UI 与进度条组件', status: 'in_progress' },
+          { title: '实测 bot item show JSON 结构', status: 'completed' },
+          { title: '实现 4 级任务卡进度计算器', status: 'completed' },
+          { title: '接入对话与工作区直达跳转', status: 'completed' },
+          { title: '实现独立任务详情页与跳转按钮', status: 'in_progress' },
           { title: '完成单测与 check/validate 全量验证', status: 'pending' }
         ],
         updatedAt: BASE_TIME - 5_000
@@ -109,6 +110,7 @@ const monitoringProgressSnapshot: MonitorSnapshot = {
       isRemote: true,
       botName: null,
       terminalId: null,
+      terminalHandle: 'orca_session_id:sess-h800-1',
       terminalTitle: null,
       paneKey: 'pane-h800',
       sessionId: 'sess-h800-1',
@@ -155,6 +157,7 @@ const monitoringProgressSnapshot: MonitorSnapshot = {
       isRemote: false,
       botName: 'Workerr',
       terminalId: null,
+      terminalHandle: 'orca_session_id:sess-workerr-unread',
       terminalTitle: null,
       paneKey: 'pane-w1',
       sessionId: 'sess-workerr-unread',
@@ -183,20 +186,68 @@ const monitoringProgressSnapshot: MonitorSnapshot = {
   ],
   botItems: [
     {
-      uid: 'item-99',
-      number: 99,
+      uid: 'item-100',
+      number: 100,
       botId: 'bot-leeonn',
       botName: 'Leeonn',
-      title: '升级「全局 Agent 总览」插件至 v0.2',
+      title: '升级「全局 Agent 总览」插件至 v0.3（进度条+详情页+直达跳转）',
       status: 'in_progress',
-      doneMeans: '完成进度条、跨主机聚合与 Bot 任务卡升级并通过全部校验',
+      description: '为任务卡补齐 4 级进度条、独立详情页，并支持一键跳转对话与打开工作区。',
+      doneMeans: '完成进度条、独立详情页、跳转对话与打开工作区，并通过全部自动化校验。',
       question: null,
       waitReason: null,
+      chatId: '47cce41b-f94a-42da-9e66-2ab68a81691a',
+      chatHandle: 'orca_session_id:47cce41b-f94a-42da-9e66-2ab68a81691a',
       chatTitle: 'Compare Deepseek Harness And Orca',
-      dispatchCount: 1,
+      workspaceId: 'ws-monitor',
+      workspaceName: 'main',
+      workspaceHostId: 'local',
+      workspaceHostName: '本机',
+      workspaceIsRemote: false,
+      workspacePath: '~/global-agent-monitor',
+      dispatchCount: 2,
       activeDispatchCount: 1,
-      links: [{ kind: 'dispatch', ref: 'ctx_1', title: 'v0.2 升级', state: 'working', agent: 'antigravity' }],
-      updatedAt: BASE_TIME - 10_000,
+      links: [
+        {
+          kind: 'dispatch',
+          ref: 'ctx_87707614cd10',
+          title: '实现 v0.3.0 进度条与详情页',
+          state: 'working',
+          agent: 'antigravity',
+          startedAt: BASE_TIME - 120_000
+        },
+        {
+          kind: 'dispatch',
+          ref: 'ctx_old_retry',
+          title: '早期草案调研',
+          state: 'completed',
+          agent: 'codex',
+          startedAt: BASE_TIME - 600_000,
+          settledAt: BASE_TIME - 400_000,
+          reportSubject: '已完成 bot item show 字段核对',
+          reportBody: '已实测 orca bot item show 与 orca terminal switch 的真实 JSON 返回格式。'
+        }
+      ],
+      progress: {
+        mode: 'steps',
+        source: 'agent-todo',
+        sourceLabel: 'Agent 实时代办',
+        percent: 60,
+        completedCount: 3,
+        totalCount: 5,
+        label: '已完成 3/5 步 (60%)',
+        summary: '当前步骤：实现独立任务详情页与跳转按钮 · 3/5 步',
+        currentStepTitle: '实现独立任务详情页与跳转按钮',
+        steps: [
+          { title: '实测 bot item show JSON 结构', status: 'completed' },
+          { title: '实现 4 级任务卡进度计算器', status: 'completed' },
+          { title: '接入对话与工作区直达跳转', status: 'completed' },
+          { title: '实现独立任务详情页与跳转按钮', status: 'in_progress' },
+          { title: '完成单测与 check/validate 全量验证', status: 'pending' }
+        ],
+        updatedAt: BASE_TIME - 5_000
+      },
+      updatedAt: BASE_TIME - 5_000,
       createdAt: BASE_TIME - 600_000,
       closedAt: null
     },
@@ -210,13 +261,109 @@ const monitoringProgressSnapshot: MonitorSnapshot = {
       doneMeans: '保留逐位等价的无损基线并对照独立有损分支的延迟与误差',
       question: null,
       waitReason: '等待远端 GPU 巡检任务回传最新 benchmark 结果',
+      chatId: '35508877-62bb-4a3d-b70e-b6f1c5b6fd74',
+      chatHandle: 'orca_session_id:35508877-62bb-4a3d-b70e-b6f1c5b6fd74',
       chatTitle: 'auto-engine 巡检',
+      workspaceId: 'wt-h800-staging',
+      workspaceName: 'staging',
+      workspaceHostId: 'env-h800',
+      workspaceHostName: 'h800-lck',
+      workspaceIsRemote: true,
+      workspaceTerminalHandle: 'orca_session_id:sess-h800-1',
       dispatchCount: 2,
       activeDispatchCount: 1,
-      links: [],
+      links: [
+        { kind: 'dispatch', ref: 'ctx_b1', title: '无损基线对齐', state: 'completed', agent: 'codex' },
+        { kind: 'dispatch', ref: 'ctx_b2', title: 'RGB 端到端压测', state: 'working', agent: 'codex' }
+      ],
+      progress: {
+        mode: 'steps',
+        source: 'dispatches',
+        sourceLabel: '关联执行',
+        percent: 50,
+        completedCount: 1,
+        totalCount: 2,
+        label: '关联执行 1/2 完成 (50%)',
+        summary: '执行中：[codex] RGB 端到端压测 · 1/2 项',
+        currentStepTitle: '[codex] RGB 端到端压测',
+        steps: [
+          { id: 'ctx_b1', title: '[codex] 无损基线对齐', status: 'completed' },
+          { id: 'ctx_b2', title: '[codex] RGB 端到端压测', status: 'in_progress' }
+        ],
+        updatedAt: BASE_TIME - 300_000
+      },
       updatedAt: BASE_TIME - 300_000,
       createdAt: BASE_TIME - 3_600_000,
       closedAt: null
+    },
+    {
+      uid: 'item-99',
+      number: 99,
+      botId: 'bot-leeonn',
+      botName: 'Leeonn',
+      title: '交付 v0.2.1 去重与状态修复版本',
+      status: 'done',
+      doneMeans: '全部回归测试通过并更新至主分支',
+      question: null,
+      waitReason: null,
+      chatId: '47cce41b-f94a-42da-9e66-2ab68a81691a',
+      chatHandle: 'orca_session_id:47cce41b-f94a-42da-9e66-2ab68a81691a',
+      chatTitle: 'Compare Deepseek Harness And Orca',
+      workspaceId: 'folder:leeonn',
+      workspaceName: 'Leeonn',
+      workspaceHostId: 'local',
+      workspaceHostName: '本机',
+      workspaceIsRemote: false,
+      dispatchCount: 1,
+      activeDispatchCount: 0,
+      links: [],
+      progress: {
+        mode: 'phase',
+        source: 'phase',
+        sourceLabel: '阶段状态',
+        percent: 100,
+        completedCount: 1,
+        totalCount: 1,
+        label: '已结项 · 100%',
+        summary: '已结项 · 验收完成',
+        currentStepTitle: null,
+        steps: [],
+        updatedAt: BASE_TIME - 900_000
+      },
+      updatedAt: BASE_TIME - 900_000,
+      createdAt: BASE_TIME - 1_800_000,
+      closedAt: BASE_TIME - 900_000
+    },
+    {
+      uid: 'item-95-cancel',
+      number: 95,
+      botId: 'bot-leeonn',
+      botName: 'Leeonn',
+      title: '已取消的旧版批量迁移方案',
+      status: 'cancelled',
+      doneMeans: null,
+      question: null,
+      waitReason: null,
+      chatTitle: 'Home',
+      dispatchCount: 0,
+      activeDispatchCount: 0,
+      links: [],
+      progress: {
+        mode: 'cancelled',
+        source: 'phase',
+        sourceLabel: '阶段状态',
+        percent: null,
+        completedCount: 0,
+        totalCount: 0,
+        label: '已取消',
+        summary: '该任务已取消，不再推进',
+        currentStepTitle: null,
+        steps: [],
+        updatedAt: BASE_TIME - 1_200_000
+      },
+      updatedAt: BASE_TIME - 1_200_000,
+      createdAt: BASE_TIME - 2_400_000,
+      closedAt: BASE_TIME - 1_200_000
     }
   ],
   toolActivities: [],
@@ -237,8 +384,8 @@ const monitoringProgressSnapshot: MonitorSnapshot = {
     botInProgress: 1,
     botWaiting: 1,
     botPlanned: 0,
-    botDone: 0,
-    botTotal: 2,
+    botDone: 2,
+    botTotal: 4,
     automations: 1,
     enabledAutomations: 1,
     toolsRunning: 1,
@@ -254,6 +401,121 @@ const monitoringProgressSnapshot: MonitorSnapshot = {
     hasSessions: true,
     hasCli: true
   }
+}
+
+const taskDetailSample: TaskDetailPayload = {
+  ok: true,
+  fromCache: false,
+  fetchedAt: BASE_TIME,
+  item: monitoringProgressSnapshot.botItems[0],
+  fullDescription:
+    '根据主人试用反馈，在每张任务卡上展示真实进度条与代办清单，并为每个任务提供独立详情页，同时支持直接跳转对话与打开工作区。',
+  fullDoneMeans:
+    '在 /Users/leeon/Desktop/coding/global-agent-monitor 完成 v0.3.0 升级并通过 validate/test/check 全量校验。',
+  fullQuestion: null,
+  questionOptions: [],
+  fullWaitReason: null,
+  fullCloseNote: null,
+  events: [
+    {
+      id: 'e690',
+      kind: 'commented',
+      actorKind: 'bot',
+      actorName: 'Leeonn',
+      summary: '进展备注',
+      body: '已纳入补充需求：支持从监控页和任务卡一键跳转具体对话及打开对应工作区。',
+      at: BASE_TIME - 15_000
+    },
+    {
+      id: 'e687',
+      kind: 'status',
+      actorKind: 'bot',
+      actorName: 'Leeonn',
+      summary: '状态变更：待开始 → 进行中',
+      body: null,
+      fromStatus: 'planned',
+      toStatus: 'in_progress',
+      at: BASE_TIME - 120_000
+    },
+    {
+      id: 'e686',
+      kind: 'linked',
+      actorKind: 'bot',
+      actorName: 'Leeonn',
+      summary: '关联对象：dispatch:ctx_87707614cd10',
+      body: null,
+      at: BASE_TIME - 125_000
+    },
+    {
+      id: 'e685',
+      kind: 'made',
+      actorKind: 'bot',
+      actorName: 'Leeonn',
+      summary: '创建任务卡',
+      body: '完成 v0.3.0 升级（任务卡进度条 + 独立详情页 + 重连去重）。',
+      at: BASE_TIME - 600_000
+    }
+  ],
+  linkedAgents: [
+    {
+      id: 'terminal:term-monitor',
+      title: '升级全局 Agent 总览至 v0.3',
+      agent: 'antigravity',
+      state: 'working',
+      hostId: 'local',
+      hostName: '本机',
+      isRemote: false,
+      workspaceId: 'ws-monitor',
+      workspaceName: 'main',
+      terminalId: 'term-monitor',
+      terminalHandle: 'term-monitor',
+      sessionId: 'sess-v03',
+      canFocus: true,
+      latestTool: {
+        tool: 'edit_file',
+        status: 'running',
+        inputSummary: 'path=src/panel.tsx',
+        durationMs: null,
+        startedAt: BASE_TIME - 3_000
+      },
+      progress: monitoringProgressSnapshot.tasks[0].progress,
+      updatedAt: BASE_TIME - 5_000
+    }
+  ],
+  recentTools: [
+    {
+      id: 'call:detail-edit-1',
+      callId: 'detail-edit-1',
+      agent: 'antigravity',
+      workspaceId: 'ws-monitor',
+      workspaceName: 'main',
+      projectName: 'global-agent-monitor',
+      terminalId: 'term-monitor',
+      tool: 'edit_file',
+      inputSummary: 'path=src/panel.tsx',
+      outputSummary: null,
+      status: 'running',
+      startedAt: BASE_TIME - 3_000,
+      finishedAt: null,
+      durationMs: null
+    },
+    {
+      id: 'call:detail-test-2',
+      callId: 'detail-test-2',
+      agent: 'antigravity',
+      workspaceId: 'ws-monitor',
+      workspaceName: 'main',
+      projectName: 'global-agent-monitor',
+      terminalId: 'term-monitor',
+      tool: 'run_command',
+      inputSummary: 'command=orca plugin test . --json',
+      outputSummary: 'ok=true',
+      status: 'completed',
+      startedAt: BASE_TIME - 40_000,
+      finishedAt: BASE_TIME - 39_100,
+      durationMs: 900
+    }
+  ]
 }
 
 const pendingAttentionSnapshot: MonitorSnapshot = {
@@ -278,11 +540,32 @@ const pendingAttentionSnapshot: MonitorSnapshot = {
       status: 'needs_you',
       doneMeans: '主人确认质量/延迟权衡方案后推进合入',
       question: '当前 FP8 方案延迟降低 38%，视频 PSNR 下降 0.15dB，是否批准上线？',
+      questionOptions: ['批准上线 FP8 分支', '保留 BF16 基线并继续调优'],
       waitReason: null,
+      chatId: '47cce41b-f94a-42da-9e66-2ab68a81691a',
+      chatHandle: 'orca_session_id:47cce41b-f94a-42da-9e66-2ab68a81691a',
       chatTitle: 'Home',
+      workspaceId: 'folder:leeonn',
+      workspaceName: 'Leeonn',
+      workspaceHostId: 'local',
+      workspaceHostName: '本机',
+      workspaceIsRemote: false,
       dispatchCount: 1,
       activeDispatchCount: 0,
       links: [],
+      progress: {
+        mode: 'phase',
+        source: 'phase',
+        sourceLabel: '阶段状态',
+        percent: 85,
+        completedCount: 0,
+        totalCount: 0,
+        label: '待你拍板 · 85%',
+        summary: '待你拍板 · 等待确认后收口',
+        currentStepTitle: null,
+        steps: [],
+        updatedAt: BASE_TIME - 15_000
+      },
       updatedAt: BASE_TIME - 15_000,
       createdAt: BASE_TIME - 120_000,
       closedAt: null
@@ -428,6 +711,34 @@ export default defineCheck({
     theme: 'dark',
     requests: {
       'monitor.getSnapshot': () => monitoringProgressSnapshot
+    }
+  },
+  taskCardsWithProgress: {
+    theme: 'dark',
+    persisted: {
+      plugin: {
+        'monitor.tab': 'tasks'
+      }
+    },
+    requests: {
+      'monitor.getSnapshot': () => monitoringProgressSnapshot
+    }
+  },
+  taskDetailPage: {
+    theme: 'dark',
+    persisted: {
+      plugin: {
+        'monitor.tab': 'tasks',
+        'monitor.selectedTask': {
+          botName: 'Leeonn',
+          number: 100,
+          uid: 'item-100'
+        }
+      }
+    },
+    requests: {
+      'monitor.getSnapshot': () => monitoringProgressSnapshot,
+      'monitor.getTaskDetail': () => taskDetailSample
     }
   },
   pendingAttentionAlert: {

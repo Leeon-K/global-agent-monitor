@@ -11,6 +11,7 @@ import {
   Heading,
   IconButton,
   Input,
+  Link,
   plugin,
   Progress,
   read,
@@ -28,21 +29,32 @@ import {
   type PanelContext,
   type Tone
 } from 'orca'
-import { formatToolBreakdown } from './progress-parser'
+import { computeBotItemProgress, formatToolBreakdown } from './progress-parser'
 import type {
   AgentState,
   AgentTaskItem,
   AutomationItem,
   BotItem,
+  BotItemLinkSummary,
+  BotItemProgress,
   BotItemStatus,
+  LinkedAgentInfo,
   MonitorCounts,
   MonitorSnapshot,
   StepStatus,
+  TaskDetailEvent,
+  TaskDetailPayload,
   ToolActivityItem
 } from './protocol'
 import { formatDurationMs, formatTokens, joinUniqueMetaParts } from './utils'
 
 export type MonitorTab = 'monitoring' | 'tasks' | 'agents' | 'tools' | 'history'
+
+export interface SelectedTaskRef {
+  botName: string
+  number: number | null
+  uid: string
+}
 
 type FeedbackState = {
   tone: Tone
@@ -62,6 +74,27 @@ const activeTabAtom = atom<MonitorTab>('monitor.tab', 'monitoring', {
       ? (stored as MonitorTab)
       : 'monitoring'
 })
+const selectedTaskRefAtom = atom<SelectedTaskRef | null>('monitor.selectedTask', null, {
+  persist: 'plugin',
+  version: 1,
+  migrate: (stored) => {
+    if (stored && typeof stored === 'object' && !Array.isArray(stored)) {
+      const obj = stored as Record<string, unknown>
+      if (typeof obj.botName === 'string' && typeof obj.uid === 'string') {
+        return {
+          botName: obj.botName,
+          number: typeof obj.number === 'number' ? obj.number : null,
+          uid: obj.uid
+        }
+      }
+    }
+    return null
+  }
+})
+const taskDetailAtom = atom<TaskDetailPayload | null>('monitor.taskDetail', null)
+const taskDetailLoadingAtom = atom<boolean>('monitor.taskDetailLoading', false)
+const taskDetailErrorAtom = atom<string | null>('monitor.taskDetailError', null)
+
 const searchQueryAtom = atom<string>('monitor.query', '')
 const hostFilterAtom = atom<string>('monitor.hostFilter', '__all__')
 const projectFilterAtom = atom<string>('monitor.projectFilter', '__all__')
@@ -133,6 +166,99 @@ function botStatusTone(status: BotItemStatus): Tone {
   }
 }
 
+function dispatchStateLabel(state: string | null | undefined): string {
+  const s = (state ?? '').trim().toLowerCase()
+  switch (s) {
+    case 'working':
+    case 'running':
+    case 'active':
+    case 'ready':
+      return '运行中'
+    case 'completed':
+    case 'done':
+    case 'succeeded':
+      return '已完成'
+    case 'stopped':
+    case 'cancelled':
+    case 'canceled':
+      return '已停止'
+    case 'failed':
+    case 'error':
+      return '失败'
+    case 'queued':
+    case 'pending':
+      return '排队中'
+    default:
+      return state || '未知'
+  }
+}
+
+function dispatchStateTone(state: string | null | undefined): Tone {
+  const s = (state ?? '').trim().toLowerCase()
+  switch (s) {
+    case 'working':
+    case 'running':
+    case 'active':
+    case 'ready':
+      return 'accent'
+    case 'completed':
+    case 'done':
+    case 'succeeded':
+      return 'success'
+    case 'failed':
+    case 'error':
+      return 'danger'
+    default:
+      return 'neutral'
+  }
+}
+
+function eventKindLabel(kind: string): string {
+  switch (kind) {
+    case 'made':
+      return '创建'
+    case 'status':
+      return '状态'
+    case 'commented':
+      return '进展'
+    case 'linked':
+      return '关联'
+    case 'unlinked':
+      return '解绑'
+    case 'asked':
+    case 'question':
+      return '提问'
+    case 'answered':
+      return '答复'
+    case 'closed':
+      return '结项'
+    case 'reopened':
+      return '重开'
+    case 'edited':
+    case 'updated':
+      return '编辑'
+    default:
+      return kind
+  }
+}
+
+function eventKindTone(kind: string): Tone {
+  switch (kind) {
+    case 'commented':
+      return 'accent'
+    case 'status':
+      return 'warning'
+    case 'asked':
+    case 'question':
+      return 'danger'
+    case 'closed':
+    case 'answered':
+      return 'success'
+    default:
+      return 'neutral'
+  }
+}
+
 function stepStatusIcon(status: StepStatus): string {
   switch (status) {
     case 'completed':
@@ -174,6 +300,32 @@ function isAttentionState(state: AgentState): boolean {
   return state === 'blocked' || state === 'waiting'
 }
 
+function resolveBotProgress(item: BotItem): BotItemProgress {
+  return (
+    item.progress ??
+    computeBotItemProgress({
+      status: item.status,
+      waitReason: item.waitReason,
+      links: item.links,
+      updatedAt: item.updatedAt
+    })
+  )
+}
+
+function resolveBotChatHandle(item: BotItem): string | null {
+  if (item.chatHandle) return item.chatHandle
+  if (item.chatId) {
+    return item.chatId.startsWith('orca_session_id:')
+      ? item.chatId
+      : `orca_session_id:${item.chatId}`
+  }
+  return null
+}
+
+function isHttpUrl(raw: string | null | undefined): raw is string {
+  return typeof raw === 'string' && /^https?:\/\//i.test(raw.trim())
+}
+
 async function loadSnapshot(forceRefresh: boolean, signal?: AbortSignal): Promise<void> {
   set(loadingAtom, true)
   set(errorAtom, null)
@@ -189,13 +341,89 @@ async function loadSnapshot(forceRefresh: boolean, signal?: AbortSignal): Promis
   }
 }
 
+async function loadTaskDetail(
+  ref: SelectedTaskRef,
+  forceRefresh: boolean,
+  signal?: AbortSignal
+): Promise<void> {
+  set(taskDetailLoadingAtom, true)
+  set(taskDetailErrorAtom, null)
+  try {
+    const detail = await plugin.request(
+      'monitor.getTaskDetail',
+      {
+        botName: ref.botName,
+        number: ref.number,
+        uid: ref.uid,
+        forceRefresh
+      },
+      { signal }
+    )
+    if (signal?.aborted) return
+    // Ensure user did not already navigate away
+    const currentRef = read(selectedTaskRefAtom)
+    if (!currentRef || currentRef.uid !== ref.uid) return
+    set(taskDetailAtom, detail)
+    set(taskDetailLoadingAtom, false)
+    if (!detail.ok && detail.error) {
+      set(taskDetailErrorAtom, detail.error)
+    } else if (detail.error) {
+      set(taskDetailErrorAtom, `实时刷新失败，当前展示缓存数据：${detail.error}`)
+    }
+  } catch (err: unknown) {
+    if (signal?.aborted) return
+    set(taskDetailLoadingAtom, false)
+    set(taskDetailErrorAtom, err instanceof Error ? err.message : '加载任务详情失败')
+  }
+}
+
+function openTaskDetail(item: BotItem): void {
+  const ref: SelectedTaskRef = {
+    botName: item.botName,
+    number: item.number,
+    uid: item.uid
+  }
+  set(feedbackAtom, null)
+  set(taskDetailErrorAtom, null)
+  set(selectedTaskRefAtom, ref)
+  // Seed detail view immediately with list-card item so there is zero blank flash
+  set(taskDetailAtom, {
+    ok: true,
+    fromCache: true,
+    fetchedAt: item.updatedAt,
+    item,
+    fullDescription: item.description ?? null,
+    fullDoneMeans: item.doneMeans ?? null,
+    fullQuestion: item.question ?? null,
+    questionOptions: item.questionOptions ?? [],
+    fullWaitReason: item.waitReason ?? null,
+    fullCloseNote: item.closeNote ?? null,
+    events: [],
+    linkedAgents: [],
+    recentTools: []
+  })
+  void loadTaskDetail(ref, false)
+}
+
+function closeTaskDetail(): void {
+  set(selectedTaskRefAtom, null)
+  set(taskDetailAtom, null)
+  set(taskDetailLoadingAtom, false)
+  set(taskDetailErrorAtom, null)
+  set(feedbackAtom, null)
+}
+
 async function focusTask(task: {
   id: string
   workspaceId: string | null
   terminalId: string | null
+  terminalHandle?: string | null
+  sessionId?: string | null
+  hostId?: string | null
   hostName?: string | null
   workspaceName?: string | null
   isRemote?: boolean
+  preferWorkspace?: boolean
 }): Promise<void> {
   set(busyActionIdAtom, task.id)
   set(feedbackAtom, null)
@@ -203,13 +431,17 @@ async function focusTask(task: {
     const res = await plugin.request('monitor.focusTask', {
       workspaceId: task.workspaceId,
       terminalId: task.terminalId,
+      terminalHandle: task.terminalHandle ?? null,
+      sessionId: task.sessionId ?? null,
+      hostId: task.hostId ?? null,
       hostName: task.hostName ?? null,
       workspaceName: task.workspaceName ?? null,
-      isRemote: Boolean(task.isRemote)
+      isRemote: Boolean(task.isRemote),
+      preferWorkspace: Boolean(task.preferWorkspace)
     })
     set(feedbackAtom, {
       tone: res.ok ? 'success' : 'warning',
-      message: res.message ?? (res.ok ? '已跳转' : '未能跳转')
+      message: res.message ?? (res.ok ? '已跳转到对应对话' : '未能跳转')
     })
   } catch (err: unknown) {
     set(feedbackAtom, {
@@ -265,9 +497,36 @@ export function setup(ctx: PanelContext): void {
       set(snapshotAtom, next)
       set(loadingAtom, false)
       set(errorAtom, null)
+
+      // Keep open task detail view in sync with live progress & status updates from snapshots
+      const currentRef = read(selectedTaskRefAtom)
+      const currentDetail = read(taskDetailAtom)
+      if (currentRef && currentDetail) {
+        const updatedItem = next.botItems.find(
+          (b) =>
+            b.uid === currentRef.uid ||
+            (currentRef.number !== null &&
+              b.number === currentRef.number &&
+              b.botName === currentRef.botName)
+        )
+        if (updatedItem) {
+          set(taskDetailAtom, {
+            ...currentDetail,
+            item: {
+              ...currentDetail.item,
+              ...updatedItem,
+              progress: updatedItem.progress ?? currentDetail.item.progress
+            }
+          })
+        }
+      }
     })
   )
   void loadSnapshot(false, ctx.signal)
+  const initialSelected = read(selectedTaskRefAtom)
+  if (initialSelected) {
+    void loadTaskDetail(initialSelected, false, ctx.signal)
+  }
 }
 
 function matchesSearch(haystack: (string | null | undefined)[], query: string): boolean {
@@ -300,12 +559,25 @@ function StatTile(props: {
   )
 }
 
-function BotItemCard(props: { item: BotItem }) {
-  const { item } = props
+function BotItemCard(props: { item: BotItem; keyPrefix: string; busyId: string | null }) {
+  const { item, keyPrefix, busyId } = props
   const isNeedsYou = item.status === 'needs_you'
   const isWaiting = item.status === 'waiting'
+  const progress = resolveBotProgress(item)
+  const chatHandle = resolveBotChatHandle(item)
+  const chatActionId = `bot-chat:${item.uid}`
+  const wsActionId = `bot-ws:${item.uid}`
+  const hasWorkspaceTarget = Boolean(item.workspaceId || item.workspaceIsRemote)
+  const workspaceDisplay = item.workspaceName || item.workspacePath || item.botName
 
   const metaParts: string[] = []
+  if (item.workspaceName) {
+    metaParts.push(
+      item.workspaceIsRemote && item.workspaceHostName
+        ? `工作区：${item.workspaceHostName}/${item.workspaceName}`
+        : `工作区：${item.workspaceName}`
+    )
+  }
   if (item.dispatchCount > 0) {
     metaParts.push(
       item.activeDispatchCount > 0
@@ -320,7 +592,7 @@ function BotItemCard(props: { item: BotItem }) {
 
   return (
     <Box
-      key={`bot-item:${item.uid}`}
+      key={`${keyPrefix}:${item.uid}`}
       padding="sm"
       radius="md"
       border={isNeedsYou ? 'danger' : isWaiting ? 'warning' : true}
@@ -338,6 +610,33 @@ function BotItemCard(props: { item: BotItem }) {
 
       <Text weight="semibold">{item.title}</Text>
 
+      {/* Progress bar & one-line step/phase summary */}
+      {progress.mode === 'cancelled' ? (
+        <Box padding="xs" radius="sm" background="muted" gap="none">
+          <Text muted size="xs">
+            已取消 · 该任务已停止推进
+          </Text>
+        </Box>
+      ) : (
+        <Stack gap="none">
+          <Progress
+            label={progress.label}
+            value={progress.percent !== null ? progress.percent : undefined}
+          />
+          <Row justify="between" align="center" gap="xs" wrap>
+            <Text
+              size="xs"
+              tone={progress.mode === 'steps' ? 'accent' : undefined}
+              muted={progress.mode !== 'steps'}
+              truncate
+            >
+              {progress.summary}
+            </Text>
+            <Badge tone="neutral">{progress.sourceLabel}</Badge>
+          </Row>
+        </Stack>
+      )}
+
       {item.question ? (
         <Box padding="xs" radius="sm" border="warning" background="warning" gap="none">
           <Text size="xs" weight="semibold" tone="warning">
@@ -353,7 +652,7 @@ function BotItemCard(props: { item: BotItem }) {
       ) : null}
 
       {item.doneMeans ? (
-        <Text muted size="xs">
+        <Text muted size="xs" truncate>
           {`验收标准：${item.doneMeans}`}
         </Text>
       ) : null}
@@ -363,6 +662,74 @@ function BotItemCard(props: { item: BotItem }) {
           {metaText}
         </Text>
       ) : null}
+
+      <Row gap="xs" align="center" wrap>
+        <Button
+          key={`${keyPrefix}:${item.uid}:detail`}
+          size="xs"
+          variant="outline"
+          tone="accent"
+          icon="next"
+          tooltip="打开该任务的独立详情页，查看完整代办清单、关联执行与进展时间线"
+          onPress={() => openTaskDetail(item)}
+        >
+          查看详情
+        </Button>
+
+        {hasWorkspaceTarget ? (
+          <Button
+            key={`${keyPrefix}:${item.uid}:workspace`}
+            size="xs"
+            variant="outline"
+            icon={item.workspaceIsRemote ? 'cloud' : 'folder'}
+            disabled={busyId === wsActionId}
+            tooltip={
+              item.workspaceIsRemote
+                ? `查看远端主机「${item.workspaceHostName ?? '远端'}」上的工作区「${workspaceDisplay}」`
+                : `打开工作区「${workspaceDisplay}」`
+            }
+            onPress={() =>
+              void focusTask({
+                id: wsActionId,
+                workspaceId: item.workspaceId ?? null,
+                terminalId: null,
+                terminalHandle: item.workspaceTerminalHandle ?? null,
+                hostId: item.workspaceHostId ?? null,
+                hostName: item.workspaceHostName ?? null,
+                workspaceName: workspaceDisplay,
+                isRemote: Boolean(item.workspaceIsRemote),
+                preferWorkspace: true
+              })
+            }
+          >
+            打开工作区
+          </Button>
+        ) : null}
+
+        {chatHandle ? (
+          <Button
+            key={`${keyPrefix}:${item.uid}:chat`}
+            size="xs"
+            variant="ghost"
+            icon="open-external"
+            disabled={busyId === chatActionId}
+            tooltip={`直接跳转到任务所属对话${item.chatTitle ? `「${item.chatTitle}」` : ''}`}
+            onPress={() =>
+              void focusTask({
+                id: chatActionId,
+                workspaceId: null,
+                terminalId: null,
+                terminalHandle: chatHandle,
+                sessionId: item.chatId ?? null,
+                workspaceName: item.chatTitle ?? item.botName,
+                isRemote: false
+              })
+            }
+          >
+            跳转对话
+          </Button>
+        ) : null}
+      </Row>
     </Box>
   )
 }
@@ -388,6 +755,23 @@ function AgentTaskCard(props: { task: AgentTaskItem; busyId: string | null }) {
 
   const breakdownText = formatToolBreakdown(task.toolBreakdown)
   const progress = task.progress
+  const hasChatHandle = Boolean(task.terminalHandle || task.terminalId || task.sessionId)
+
+  const focusButtonLabel = task.isRemote
+    ? hasChatHandle
+      ? `跳转对话 · ${task.hostName}`
+      : `远端 · ${task.hostName}`
+    : hasChatHandle
+      ? '跳转对话'
+      : '打开工作区'
+
+  const focusButtonTooltip = task.isRemote
+    ? hasChatHandle
+      ? `切换到远端主机「${task.hostName}」上的对话「${task.title}」`
+      : `查看远端主机「${task.hostName}」上的 ${task.workspaceName}`
+    : hasChatHandle
+      ? `跳转到「${task.title}」对应对话${task.terminalTitle ? ` (${task.terminalTitle})` : ''}`
+      : `该条目暂无具体对话句柄，将切换到工作区 ${task.workspaceName}`
 
   return (
     <Box
@@ -556,17 +940,13 @@ function AgentTaskCard(props: { task: AgentTaskItem; busyId: string | null }) {
           key={`${task.id}:focus`}
           size="xs"
           variant={attention ? 'solid' : 'outline'}
-          tone={attention ? 'warning' : 'neutral'}
+          tone={attention ? 'warning' : hasChatHandle ? 'accent' : 'neutral'}
           icon={task.isRemote ? 'cloud' : task.terminalId ? 'terminal' : 'open-external'}
           disabled={!task.canFocus || isBusy}
-          tooltip={
-            task.isRemote
-              ? `查看远端主机 ${task.hostName} 上的 ${task.workspaceName}`
-              : `切换到 ${task.workspaceName}${task.terminalTitle ? ` (${task.terminalTitle})` : ''}`
-          }
+          tooltip={focusButtonTooltip}
           onPress={() => void focusTask(task)}
         >
-          {task.isRemote ? `远端 · ${task.hostName}` : task.terminalId ? '跳转终端' : '打开工作区'}
+          {focusButtonLabel}
         </Button>
 
         {task.canResume && task.workspaceId && task.sessionId && task.agent ? (
@@ -585,6 +965,648 @@ function AgentTaskCard(props: { task: AgentTaskItem; busyId: string | null }) {
         ) : null}
       </Row>
     </Box>
+  )
+}
+
+function DispatchLinkCard(props: { link: BotItemLinkSummary; index: number }) {
+  const { link, index } = props
+  const isStopped =
+    link.state?.toLowerCase() === 'stopped' ||
+    link.state?.toLowerCase() === 'cancelled' ||
+    link.state?.toLowerCase() === 'canceled'
+
+  return (
+    <Box
+      key={`dispatch:${link.ref || index}`}
+      padding="sm"
+      radius="md"
+      border={link.state === 'working' ? 'accent' : true}
+      background="card"
+      gap="xs"
+    >
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Row gap="xs" align="center" wrap>
+          <Badge tone={dispatchStateTone(link.state)}>
+            {isStopped ? '已停止重试' : dispatchStateLabel(link.state)}
+          </Badge>
+          {link.agent ? <Badge tone="neutral">{link.agent}</Badge> : null}
+          {link.host ? <Badge tone="neutral">{link.host}</Badge> : null}
+          {link.ref ? <Code>{link.ref}</Code> : null}
+        </Row>
+        {link.settledAt ? (
+          <Text muted size="xs">
+            结束于 <RelativeTime at={link.settledAt} format="short" muted />
+          </Text>
+        ) : link.startedAt ? (
+          <Text muted size="xs">
+            启动于 <RelativeTime at={link.startedAt} format="short" muted />
+          </Text>
+        ) : null}
+      </Row>
+
+      {link.title ? (
+        <Text weight="medium" size="sm">
+          {link.title}
+        </Text>
+      ) : null}
+
+      {link.reason ? (
+        <Text size="xs" tone="warning">
+          {`原因：${link.reason}`}
+        </Text>
+      ) : null}
+
+      {link.reportSubject ? (
+        <Box padding="xs" radius="sm" background="muted" gap="xs">
+          <Text size="xs" weight="semibold">
+            {`汇报摘要：${link.reportSubject}`}
+          </Text>
+          {link.reportBody ? (
+            <Collapsible key={`dispatch-report:${link.ref || index}`} title="查看完整汇报内容">
+              <Text size="xs">{link.reportBody}</Text>
+            </Collapsible>
+          ) : null}
+        </Box>
+      ) : link.reportBody ? (
+        <Collapsible key={`dispatch-report:${link.ref || index}`} title="查看完整汇报内容">
+          <Text size="xs">{link.reportBody}</Text>
+        </Collapsible>
+      ) : null}
+
+      {isHttpUrl(link.prUrl) ? (
+        <Link href={link.prUrl}>查看关联 PR</Link>
+      ) : null}
+    </Box>
+  )
+}
+
+function LinkedAgentRow(props: { agent: LinkedAgentInfo; busyId: string | null }) {
+  const { agent, busyId } = props
+  const hasHandle = Boolean(agent.terminalHandle || agent.terminalId || agent.sessionId)
+  const actionId = `detail-agent:${agent.id}`
+
+  return (
+    <Box
+      key={actionId}
+      padding="sm"
+      radius="md"
+      border={agent.state === 'working' ? 'accent' : true}
+      background="card"
+      gap="xs"
+    >
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Row gap="xs" align="center" wrap>
+          <Badge tone={agent.isRemote ? 'accent' : 'neutral'}>{agent.hostName}</Badge>
+          <Badge tone={agentStateTone(agent.state)}>{agentStateLabel(agent.state)}</Badge>
+          {agent.agent ? <Badge tone="neutral">{agent.agent}</Badge> : null}
+        </Row>
+        <RelativeTime at={agent.updatedAt} format="short" muted />
+      </Row>
+
+      <Text weight="semibold" size="sm">
+        {agent.title}
+      </Text>
+
+      <Text muted size="xs">
+        {`工作区：${agent.workspaceName}`}
+      </Text>
+
+      {agent.latestTool ? (
+        <Box padding="xs" radius="sm" background="muted" gap="none">
+          <Row gap="xs" align="center" wrap>
+            <Badge tone={toolStatusTone(agent.latestTool.status)}>
+              {agent.latestTool.status === 'running' ? '正在调用' : '最近工具'}
+            </Badge>
+            <Code>{agent.latestTool.tool}</Code>
+          </Row>
+          <Text muted size="xs" truncate>
+            {agent.latestTool.inputSummary}
+          </Text>
+        </Box>
+      ) : null}
+
+      <Row gap="xs" wrap>
+        <Button
+          key={`${actionId}:focus`}
+          size="xs"
+          variant="outline"
+          tone="accent"
+          icon={agent.isRemote ? 'cloud' : agent.terminalId ? 'terminal' : 'open-external'}
+          disabled={!agent.canFocus || busyId === actionId}
+          onPress={() =>
+            void focusTask({
+              id: actionId,
+              workspaceId: agent.workspaceId,
+              terminalId: agent.terminalId,
+              terminalHandle: agent.terminalHandle,
+              sessionId: agent.sessionId,
+              hostId: agent.hostId,
+              hostName: agent.hostName,
+              workspaceName: agent.workspaceName,
+              isRemote: agent.isRemote
+            })
+          }
+        >
+          {agent.isRemote
+            ? hasHandle
+              ? `跳转对话 · ${agent.hostName}`
+              : `远端 · ${agent.hostName}`
+            : hasHandle
+              ? '跳转对话'
+              : '打开工作区'}
+        </Button>
+      </Row>
+    </Box>
+  )
+}
+
+function TimelineEventCard(props: { event: TaskDetailEvent }) {
+  const { event } = props
+  return (
+    <Box key={`event:${event.id}`} padding="sm" radius="md" border background="card" gap="xs">
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Row gap="xs" align="center" wrap>
+          <Badge tone={eventKindTone(event.kind)}>{eventKindLabel(event.kind)}</Badge>
+          {event.actorName ? <Badge tone="neutral">{event.actorName}</Badge> : null}
+        </Row>
+        <RelativeTime at={event.at} format="short" muted />
+      </Row>
+      <Text size="xs" weight="semibold">
+        {event.summary}
+      </Text>
+      {event.body ? <Text size="xs">{event.body}</Text> : null}
+    </Box>
+  )
+}
+
+function TaskDetailView(props: {
+  selectedRef: SelectedTaskRef
+  detail: TaskDetailPayload | null
+  loading: boolean
+  error: string | null
+  feedback: FeedbackState
+  busyId: string | null
+}) {
+  const { selectedRef, detail, loading, error, feedback, busyId } = props
+
+  if (loading && !detail) {
+    return (
+      <Stack gap="sm">
+        <Row justify="between" align="center" gap="xs">
+          <Button key="detail:back" size="xs" variant="outline" onPress={closeTaskDetail}>
+            ← 返回总览
+          </Button>
+          <IconButton icon="refresh" label="刷新任务详情" size="xs" variant="ghost" disabled />
+        </Row>
+        <Skeleton shape="block" label="正在加载任务详情与进度清单" />
+        <Skeleton shape="text" lines={4} label="正在加载时间线" />
+      </Stack>
+    )
+  }
+
+  const item = detail?.item
+  if (!detail || !item) {
+    return (
+      <Stack gap="sm">
+        <Row justify="between" align="center" gap="xs">
+          <Button key="detail:back" size="xs" variant="outline" onPress={closeTaskDetail}>
+            ← 返回总览
+          </Button>
+          <Button
+            key="detail:refresh"
+            size="xs"
+            variant="outline"
+            icon="refresh"
+            onPress={() => void loadTaskDetail(selectedRef, true)}
+          >
+            重试
+          </Button>
+        </Row>
+        <EmptyState
+          icon="file-text"
+          title="未能加载任务详情"
+          description={error ?? '请尝试返回总览并刷新数据。'}
+        />
+      </Stack>
+    )
+  }
+
+  const progress = resolveBotProgress(item)
+  const chatHandle = resolveBotChatHandle(item)
+  const chatActionId = `detail-chat:${item.uid}`
+  const wsActionId = `detail-ws:${item.uid}`
+  const hasWorkspaceTarget = Boolean(item.workspaceId || item.workspaceIsRemote)
+  const workspaceDisplay = item.workspaceName || item.workspacePath || item.botName
+
+  const dispatchLinks = item.links.filter((l) => l.kind === 'dispatch' || l.kind === 'worker')
+  const otherLinks = item.links.filter((l) => l.kind !== 'dispatch' && l.kind !== 'worker')
+
+  return (
+    <Stack gap="sm">
+      {/* 1. Top Navigation Bar */}
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Button
+          key="detail:back"
+          size="xs"
+          variant="outline"
+          tooltip="返回任务总览列表"
+          onPress={closeTaskDetail}
+        >
+          ← 返回总览
+        </Button>
+        <Button
+          key="detail:refresh"
+          size="xs"
+          variant="outline"
+          icon="refresh"
+          disabled={loading}
+          onPress={() => void loadTaskDetail(selectedRef, true)}
+        >
+          {loading ? '刷新中' : '刷新'}
+        </Button>
+      </Row>
+
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Row gap="xs" align="center" wrap>
+          <Badge tone={botStatusTone(item.status)}>{botStatusLabel(item.status)}</Badge>
+          <Badge tone="neutral">{item.botName}</Badge>
+          {item.number !== null ? <Badge tone="neutral">#{item.number}</Badge> : null}
+        </Row>
+        <Text muted size="xs">
+          更新于 <RelativeTime at={item.updatedAt} format="short" muted />
+        </Text>
+      </Row>
+
+      {feedback ? (
+        <Callout tone={feedback.tone} icon="info">
+          <Row justify="between" align="center" gap="xs">
+            <Text size="xs">{feedback.message}</Text>
+            <IconButton
+              icon="close"
+              label="关闭提示"
+              size="xs"
+              variant="ghost"
+              onPress={() => set(feedbackAtom, null)}
+            />
+          </Row>
+        </Callout>
+      ) : null}
+
+      {error ? (
+        <Callout tone="warning" icon="warning" title="任务详情拉取提示">
+          <Text size="xs">{error}</Text>
+        </Callout>
+      ) : null}
+
+      {/* 2. Title & Progress Overview Card */}
+      <Box padding="sm" radius="md" border="accent" background="card" gap="sm">
+        <Heading level={2}>{item.title}</Heading>
+
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Text muted size="xs">
+            {joinUniqueMetaParts([
+              item.chatTitle ? `来源对话：${item.chatTitle}` : `所属 Bot：${item.botName}`,
+              item.workspaceName
+                ? item.workspaceIsRemote && item.workspaceHostName
+                  ? `工作区：${item.workspaceHostName}/${item.workspaceName}`
+                  : `工作区：${item.workspaceName}`
+                : null
+            ])}
+          </Text>
+          <Row gap="xs" align="center" wrap>
+            {hasWorkspaceTarget ? (
+              <Button
+                key="detail:open-workspace"
+                size="xs"
+                variant="outline"
+                icon={item.workspaceIsRemote ? 'cloud' : 'folder'}
+                disabled={busyId === wsActionId}
+                tooltip={
+                  item.workspaceIsRemote
+                    ? `查看远端主机「${item.workspaceHostName ?? '远端'}」上的工作区「${workspaceDisplay}」`
+                    : `打开工作区「${workspaceDisplay}」`
+                }
+                onPress={() =>
+                  void focusTask({
+                    id: wsActionId,
+                    workspaceId: item.workspaceId ?? null,
+                    terminalId: null,
+                    terminalHandle: item.workspaceTerminalHandle ?? null,
+                    hostId: item.workspaceHostId ?? null,
+                    hostName: item.workspaceHostName ?? null,
+                    workspaceName: workspaceDisplay,
+                    isRemote: Boolean(item.workspaceIsRemote),
+                    preferWorkspace: true
+                  })
+                }
+              >
+                打开工作区
+              </Button>
+            ) : null}
+            {chatHandle ? (
+              <Button
+                key="detail:jump-chat"
+                size="xs"
+                variant="outline"
+                tone="accent"
+                icon="open-external"
+                disabled={busyId === chatActionId}
+                tooltip={`跳转到来源对话${item.chatTitle ? `「${item.chatTitle}」` : ''}`}
+                onPress={() =>
+                  void focusTask({
+                    id: chatActionId,
+                    workspaceId: null,
+                    terminalId: null,
+                    terminalHandle: chatHandle,
+                    sessionId: item.chatId ?? null,
+                    workspaceName: item.chatTitle ?? item.botName,
+                    isRemote: false
+                  })
+                }
+              >
+                跳转对话
+              </Button>
+            ) : null}
+          </Row>
+        </Row>
+
+        {progress.mode === 'cancelled' ? (
+          <Callout tone="neutral" icon="info" title="任务已取消">
+            <Text size="xs">{progress.summary}</Text>
+          </Callout>
+        ) : (
+          <Stack gap="xs">
+            <Progress
+              label={progress.label}
+              value={progress.percent !== null ? progress.percent : undefined}
+            />
+            <Row justify="between" align="center" gap="xs" wrap>
+              <Text size="xs" weight="medium" tone={progress.mode === 'steps' ? 'accent' : undefined}>
+                {progress.summary}
+              </Text>
+              <Badge tone={progress.source === 'agent-todo' ? 'accent' : 'neutral'}>
+                {progress.sourceLabel}
+              </Badge>
+            </Row>
+          </Stack>
+        )}
+
+        <Separator />
+
+        {/* Steps / Todos Section */}
+        <Stack gap="xs">
+          <Row justify="between" align="center" gap="xs">
+            <Text weight="semibold" size="sm">
+              代办项清单
+            </Text>
+            {progress.steps.length > 0 ? (
+              <Badge tone="accent">
+                {`${progress.completedCount}/${progress.totalCount}`}
+              </Badge>
+            ) : (
+              <Badge tone="neutral">暂无显式步骤</Badge>
+            )}
+          </Row>
+
+          {progress.steps.length > 0 ? (
+            <Stack gap="xs">
+              {progress.steps.map((step, idx) => (
+                <Box
+                  key={`detail-step:${step.id ?? idx}`}
+                  padding="xs"
+                  radius="sm"
+                  border={step.status === 'in_progress' ? 'accent' : false}
+                  background={step.status === 'in_progress' ? 'muted' : 'none'}
+                  gap="none"
+                >
+                  <Text
+                    size="xs"
+                    weight={step.status === 'in_progress' ? 'semibold' : 'regular'}
+                    tone={
+                      step.status === 'in_progress'
+                        ? 'accent'
+                        : step.status === 'failed'
+                          ? 'danger'
+                          : undefined
+                    }
+                    muted={step.status === 'completed' || step.status === 'skipped'}
+                  >
+                    {`${stepStatusIcon(step.status)} ${step.title}`}
+                  </Text>
+                </Box>
+              ))}
+            </Stack>
+          ) : (
+            <Box padding="xs" radius="sm" background="muted" gap="none">
+              <Text muted size="xs">
+                暂未捕获到显式代办项。当本机 Agent 调用步骤/待办工具（update_steps / update_plan / TodoWrite / TaskCreate）或在任务描述与进展备注中记录 Markdown checklist 时，将自动同步到此。
+              </Text>
+            </Box>
+          )}
+        </Stack>
+      </Box>
+
+      {/* 3. Needs You / Waiting / Close Note Highlights */}
+      {item.status === 'needs_you' || detail.fullQuestion ? (
+        <Callout tone="warning" icon="warning" title="等待你拍板决策">
+          <Stack gap="xs">
+            <Text size="xs" weight="semibold">
+              {detail.fullQuestion ?? '该任务正在等待你的确认决策。'}
+            </Text>
+            {detail.questionOptions.length > 0 ? (
+              <Stack gap="none">
+                {detail.questionOptions.map((opt, idx) => (
+                  <Text key={`q-opt:${idx}`} size="xs">
+                    {`${idx + 1}. ${opt}`}
+                  </Text>
+                ))}
+              </Stack>
+            ) : null}
+          </Stack>
+        </Callout>
+      ) : null}
+
+      {item.status === 'waiting' || detail.fullWaitReason ? (
+        <Callout tone="warning" icon="info" title="外部等待条件">
+          <Text size="xs">{detail.fullWaitReason ?? '当前处于外部等待状态，等待条件满足后继续推进。'}</Text>
+        </Callout>
+      ) : null}
+
+      {detail.fullCloseNote ? (
+        <Callout tone="success" icon="check" title="结项说明">
+          <Text size="xs">{detail.fullCloseNote}</Text>
+        </Callout>
+      ) : null}
+
+      {/* 4. DoneMeans & Description (Untruncated) */}
+      {detail.fullDoneMeans || detail.fullDescription ? (
+        <Box padding="sm" radius="md" border background="card" gap="xs">
+          {detail.fullDoneMeans ? (
+            <Stack gap="none">
+              <Text weight="semibold" size="xs">
+                验收标准（Done means）
+              </Text>
+              <Text size="xs">{detail.fullDoneMeans}</Text>
+            </Stack>
+          ) : null}
+          {detail.fullDoneMeans && detail.fullDescription ? <Separator /> : null}
+          {detail.fullDescription ? (
+            <Stack gap="none">
+              <Text weight="semibold" size="xs">
+                任务描述
+              </Text>
+              <Text size="xs">{detail.fullDescription}</Text>
+            </Stack>
+          ) : null}
+        </Box>
+      ) : null}
+
+      {/* 5. Linked Active Agents, Dispatches, and External Links */}
+      {detail.linkedAgents.length > 0 ? (
+        <Stack gap="xs">
+          <Row justify="between" align="center">
+            <Text weight="semibold" size="sm">
+              关联活跃 Agent
+            </Text>
+            <Badge tone="accent">{detail.linkedAgents.length}</Badge>
+          </Row>
+          {detail.linkedAgents.map((agent) => (
+            <LinkedAgentRow key={`la:${agent.id}`} agent={agent} busyId={busyId} />
+          ))}
+        </Stack>
+      ) : null}
+
+      {dispatchLinks.length > 0 ? (
+        <Stack gap="xs">
+          <Row justify="between" align="center">
+            <Text weight="semibold" size="sm">
+              关联执行（Workers / Dispatches）
+            </Text>
+            <Badge tone="neutral">{dispatchLinks.length}</Badge>
+          </Row>
+          {dispatchLinks.map((link, idx) => (
+            <DispatchLinkCard key={`dl:${link.ref || idx}`} link={link} index={idx} />
+          ))}
+        </Stack>
+      ) : null}
+
+      {otherLinks.length > 0 ? (
+        <Stack gap="xs">
+          <Row justify="between" align="center">
+            <Text weight="semibold" size="sm">
+              其他关联链接
+            </Text>
+            <Badge tone="neutral">{otherLinks.length}</Badge>
+          </Row>
+          {otherLinks.map((link, idx) => {
+            const href = isHttpUrl(link.url)
+              ? link.url
+              : isHttpUrl(link.prUrl)
+                ? link.prUrl
+                : null
+            return (
+              <Box
+                key={`ol:${link.kind}:${link.ref || idx}`}
+                padding="xs"
+                radius="sm"
+                border
+                background="card"
+                gap="xs"
+              >
+                <Row justify="between" align="center" gap="xs" wrap>
+                  <Row gap="xs" align="center" wrap>
+                    <Badge tone="neutral">{link.kind}</Badge>
+                    {link.active === true ? <Badge tone="success">已启用</Badge> : null}
+                    {link.active === false ? <Badge tone="neutral">已停用</Badge> : null}
+                    <Code>{link.ref}</Code>
+                  </Row>
+                  {link.wakesAt ? (
+                    <Text muted size="xs">
+                      下次唤醒 <RelativeTime at={link.wakesAt} format="short" muted />
+                    </Text>
+                  ) : null}
+                </Row>
+                {link.title ? <Text size="xs">{link.title}</Text> : null}
+                {href ? <Link href={href}>{href}</Link> : null}
+              </Box>
+            )
+          })}
+        </Stack>
+      ) : null}
+
+      {/* 6. Related Live Tool Activities */}
+      <Collapsible
+        key="detail:recent-tools"
+        title={`相关实时工具动态 (${detail.recentTools.length})`}
+        defaultOpen={detail.recentTools.some((t) => t.status === 'running')}
+      >
+        {detail.recentTools.length === 0 ? (
+          <Text muted size="xs">
+            暂无与该任务关联会话匹配的本机工具调用记录。
+          </Text>
+        ) : (
+          <Stack gap="xs">
+            {detail.recentTools.map((tool) => (
+              <Box
+                key={`detail-tool:${tool.id}`}
+                padding="xs"
+                radius="sm"
+                border={tool.status === 'running' ? 'accent' : true}
+                background="card"
+                gap="none"
+              >
+                <Row justify="between" align="center" gap="xs" wrap>
+                  <Row gap="xs" align="center" wrap>
+                    <Badge tone={toolStatusTone(tool.status)}>{toolStatusLabel(tool.status)}</Badge>
+                    <Code>{tool.tool}</Code>
+                    <Badge tone="neutral">{tool.agent}</Badge>
+                  </Row>
+                  <Row gap="xs" align="center">
+                    {tool.durationMs !== null ? (
+                      <Text muted size="xs">
+                        {formatDurationMs(tool.durationMs)}
+                      </Text>
+                    ) : null}
+                    <RelativeTime at={tool.startedAt} format="short" muted />
+                  </Row>
+                </Row>
+                <Text muted size="xs" truncate>
+                  {`参数：${tool.inputSummary}`}
+                </Text>
+                {tool.outputSummary ? (
+                  <Text muted size="xs" truncate>
+                    {`结果：${tool.outputSummary}`}
+                  </Text>
+                ) : null}
+              </Box>
+            ))}
+          </Stack>
+        )}
+      </Collapsible>
+
+      {/* 7. Full Activity Timeline (Newest First) */}
+      <Stack gap="xs">
+        <Row justify="between" align="center">
+          <Text weight="semibold" size="sm">
+            完整进展时间线
+          </Text>
+          <Badge tone="neutral">{detail.events.length}</Badge>
+        </Row>
+        {detail.events.length === 0 ? (
+          <Box padding="xs" radius="sm" background="muted" gap="none">
+            <Text muted size="xs">
+              暂无历史事件记录（可点击右上角「刷新」重新拉取）。
+            </Text>
+          </Box>
+        ) : (
+          <Stack gap="xs">
+            {detail.events.map((ev) => (
+              <TimelineEventCard key={`tl:${ev.id}`} event={ev} />
+            ))}
+          </Stack>
+        )}
+      </Stack>
+    </Stack>
   )
 }
 
@@ -714,7 +1736,12 @@ function MonitoringDashboard(props: {
             <Badge tone="danger">{attentionAgents.length + needsYouItems.length}</Badge>
           </Row>
           {needsYouItems.map((item) => (
-            <BotItemCard key={`mon-bot:${item.uid}`} item={item} />
+            <BotItemCard
+              key={`mon-bot:${item.uid}`}
+              keyPrefix="mon-bot"
+              item={item}
+              busyId={busyId}
+            />
           ))}
           {attentionAgents.map((task) => (
             <AgentTaskCard key={`mon-attn:${task.id}`} task={task} busyId={busyId} />
@@ -745,7 +1772,12 @@ function MonitoringDashboard(props: {
             <Badge tone="accent">{activeBotItems.length}</Badge>
           </Row>
           {activeBotItems.map((item) => (
-            <BotItemCard key={`mon-active-bot:${item.uid}`} item={item} />
+            <BotItemCard
+              key={`mon-active-bot:${item.uid}`}
+              keyPrefix="mon-active-bot"
+              item={item}
+              busyId={busyId}
+            />
           ))}
         </Stack>
       ) : null}
@@ -874,7 +1906,8 @@ function ToolActivityList(props: {
                         void focusTask({
                           id: item.id,
                           workspaceId: item.workspaceId,
-                          terminalId: item.terminalId
+                          terminalId: item.terminalId,
+                          terminalHandle: item.terminalId
                         })
                       }
                     >
@@ -1013,6 +2046,10 @@ export default function GlobalAgentMonitorPanel() {
   const snapshot = read(snapshotAtom)
   const loading = read(loadingAtom)
   const error = read(errorAtom)
+  const selectedRef = read(selectedTaskRefAtom)
+  const taskDetail = read(taskDetailAtom)
+  const taskDetailLoading = read(taskDetailLoadingAtom)
+  const taskDetailError = read(taskDetailErrorAtom)
   const rawTab = read(activeTabAtom)
   const activeTab: MonitorTab =
     rawTab === 'monitoring' ||
@@ -1029,6 +2066,20 @@ export default function GlobalAgentMonitorPanel() {
   const groupByProject = read(groupByProjectAtom)
   const feedback = read(feedbackAtom)
   const busyId = read(busyActionIdAtom)
+
+  // Master-detail route: dedicated task detail page
+  if (selectedRef) {
+    return (
+      <TaskDetailView
+        selectedRef={selectedRef}
+        detail={taskDetail}
+        loading={taskDetailLoading}
+        error={taskDetailError}
+        feedback={feedback}
+        busyId={busyId}
+      />
+    )
+  }
 
   if (loading && !snapshot) {
     return (
@@ -1134,7 +2185,17 @@ export default function GlobalAgentMonitorPanel() {
         return false
       }
       return matchesSearch(
-        [item.title, item.botName, item.doneMeans, item.question, item.waitReason, item.chatTitle],
+        [
+          item.title,
+          item.botName,
+          item.doneMeans,
+          item.description,
+          item.question,
+          item.waitReason,
+          item.chatTitle,
+          item.progress?.summary,
+          item.progress?.currentStepTitle
+        ],
         query
       )
     })
@@ -1347,13 +2408,18 @@ export default function GlobalAgentMonitorPanel() {
                 description={
                   hasFilter
                     ? '请尝试调整搜索词或切换 Bot 筛选。'
-                    : '当 Leeonn / Workerr / scientist 等 Bot 建立任务卡后，将在此展示真实推进状态与结项记录。'
+                    : '当 Leeonn / Workerr / scientist 等 Bot 建立任务卡后，将在此展示真实推进进度条、代办项与独立详情页。'
                 }
               />
             ) : (
               <Stack gap="xs">
                 {allBotItems.map((item) => (
-                  <BotItemCard key={item.uid} item={item} />
+                  <BotItemCard
+                    key={`tab-bot:${item.uid}`}
+                    keyPrefix="tab-bot"
+                    item={item}
+                    busyId={busyId}
+                  />
                 ))}
               </Stack>
             )
@@ -1369,7 +2435,7 @@ export default function GlobalAgentMonitorPanel() {
                 hasFilter ? '没有匹配的 Agent 会话' : '暂无活跃或空闲 Agent',
                 hasFilter
                   ? '请尝试调整主机、项目筛选或搜索词。'
-                  : '在本机或已配对远端主机启动 Agent 后，这里会统一展示全部会话状态。'
+                  : '在本机或已配对远端主机启动 Agent 后，这里会统一展示全部会话状态与对话跳转。'
               )
             : null}
         </Tab>
