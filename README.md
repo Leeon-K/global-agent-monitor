@@ -1,24 +1,27 @@
-# 全局 Agent 总览 (`global-agent-monitor`)
+# 全局 Agent 总览 (`global-agent-monitor`) v0.2.0
 
-Orca 右侧边栏插件，用于在单一视图中实时监控全机多项目、Worktree / Folder、活跃 Agent、历史会话、工具调用动态与自动化任务。
+Orca 右侧边栏插件（全栈监控版），在单一视图中跨主机实时监控本机与已配对远端 GPU 服务器的 Agent 运行进度条、步骤清单、Bot 任务卡、工具动态与自动化任务。
 
-## 主要功能
+## v0.2.0 核心能力
 
-- **全局状态聚合**：通过 `project.list`、`workspace.list`、`workspace.readContext`、`agents.list`、`agent.listSessions`、`terminal.list`、`automation.list` 聚合全机状态，并对可选 Host API 进行 `orca.host.has(...)` 防御性检测与优雅降级。
-- **实时事件驱动**：订阅 `agent.status.changed`、`workspace.created`、`workspace.removed`、`workspace.changed`，增量更新内存快照并推送给已打开面板，无需轮询。
-- **只读工具调用观测**：通过 `agent.tool.before` / `agent.tool.after` Hook 以纯只读方式记录最近 50 条工具调用（绝不拦截或修改参数，自动脱敏敏感字段与截断长文本），并映射到对应 Agent 任务卡片。
-- **右侧原生组件面板（全中文）**：
-  - 顶部概览条：总计 / 运行中 / 待处理 / 已完成 / 自动化 + 一键刷新；
-  - 视图切换：`全部`、`运行中`、`待处理`、`最近完成`、`工具动态`、`自动化`；
-  - 待审批（`blocked`）/ 待回复（`waiting`）任务始终高亮置顶；
-  - 支持关键词搜索、按项目筛选与按项目分组；
-  - 一键跳转对应工作区与终端（`workspace.open` / `terminal.focus`），已结束且可恢复的会话支持一键「恢复会话」（`agent.resume`）。
-- **状态栏摘要**：通过 `statusBar.update` 在底部状态栏实时显示待处理 / 运行中数量，点击状态栏项刷新状态并切换右侧栏。
+- **精准状态语义**：
+  - Agent 会话态拆分为 `运行中 (working)`、`待审批 (blocked)`、`等你回复 (waiting)`、`空闲待命 (idle)`（Host API 的 `done` 不再误标为「已完成」）、`历史会话 (history)`；
+  - 一等 **Bot 任务卡（Bot Items）** 模型：采集全量 Bot（`Leeonn`、`Workerr`、`scientist` 等），真实区分 `等你决策 (needs_you)`、`进行中 (in_progress)`、`外部等待 (waiting)`、`待开始 (planned)` 与 `已结项 (done/cancelled)`。
+- **真·进度条与执行监控**：
+  - 在只读 `agent.tool.before` / `agent.tool.after` Hook 中自动解析主流步骤工具（Codex `update_plan`、Claude Code `TodoWrite` / `TaskCreate` / `TaskUpdate`、Antigravity `update_steps` 等），渲染原生 `<Progress value={percent} />`、高亮当前步骤，并用 `<Collapsible>` 折叠展示步骤清单（✅ / 🔄 / ⏳ / ⏭️ / ⛔）；
+  - 无步骤清单的运行中 Agent 展示不确定 `<Progress />`、本轮工具步数分解（`读 X · 改 Y · 命令 Z`）以及静默超 3 分钟的「静默较久，建议查看」卡顿预警徽章；
+  - 展示 `lastAsked` / `lastSaid` 最新进展摘要、未读徽章、消息数与 Token 计数。
+- **跨主机统一总览**：
+  - 并发、短超时（5s）、故障隔离地拉取本机与所有已配对远端环境（如 `h800-lck`、`h800-2-lck`、`b300-lck`）；单台离线/不可达（如 `baige-h100x2`）自动隔离提示，绝不阻塞其他主机；
+  - 智能节流刷新（18s 后台增量刷新远端与 Bot Items；本地 Host 事件实时零延迟推送）。
+- **重设计默认视图**：
+  - 顶部 5 项核心概览：`运行中` / `需你处理` / `进行中任务` / `未读 / 空闲` / `自动化`；
+  - 默认停在 `监控中` Tab（置顶需你处理 → 正在运行含进度条 → 进行中 Bot 任务卡 → 最近未读会话），并提供 `任务卡`、`全机 Agent`（支持按主机筛选与按项目分组）、`工具动态`、`历史与自动化` 5 个清晰视图；
+  - 保持 6 项最小 Host API capabilities 不膨胀（`workspace:read`、`workspace:write`、`agent:read`、`agent:launch`、`automation:read`、`history:read`）。
 
 ## 本地验证与测试
 
 ```sh
-orca plugin types .
 orca plugin validate . --json
 orca plugin test . --json
 orca plugin check . --json

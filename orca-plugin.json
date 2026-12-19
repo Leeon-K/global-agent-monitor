@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "global-agent-monitor",
   "name": "全局 Agent 总览",
-  "version": "0.1.0",
-  "description": "在右侧边栏实时总览全机多项目、Worktree、Agent 任务状态、工具调用动态与自动化任务，并支持一键跳转与会话恢复。",
+  "version": "0.2.0",
+  "description": "跨主机实时监控本机与远端 GPU 服务器的 Agent 运行进度条、步骤清单、Bot 任务卡、工具动态与自动化任务，支持空闲与结项语义区分及一键跳转。",
   "engines": {
     "orca": ">=1.4.259"
   },

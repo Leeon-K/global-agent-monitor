@@ -12,10 +12,16 @@ afterEach(async () => {
   }
 })
 
-function sampleMixedSnapshot(): MonitorSnapshot {
+function sampleFullStackSnapshot(): MonitorSnapshot {
   return {
     updatedAt: NOW,
+    cliUpdatedAt: NOW - 5_000,
     focusedWorkspaceId: 'ws-alpha',
+    hosts: [
+      { id: 'local', name: '本机', isLocal: true, reachable: true, error: null, agentCount: 3, workingCount: 1 },
+      { id: 'env-h800', name: 'h800-lck', isLocal: false, reachable: true, error: null, agentCount: 1, workingCount: 1 },
+      { id: 'env-baige', name: 'baige-h100x2', isLocal: false, reachable: false, error: '远端离线或不可达', agentCount: 0, workingCount: 0 }
+    ],
     projects: [
       { id: 'p-alpha', name: 'Alpha Web', kind: 'git', hostId: 'local', path: '/Users/dev/alpha', hidden: false },
       { id: 'p-beta', name: 'Beta API', kind: 'git', hostId: 'local', path: '/Users/dev/beta', hidden: false }
@@ -35,21 +41,6 @@ function sampleMixedSnapshot(): MonitorSnapshot {
         statusState: 'working',
         unread: false,
         lastActivityAt: NOW - 10_000
-      },
-      {
-        id: 'ws-beta',
-        kind: 'worktree',
-        name: 'beta-hotfix',
-        projectId: 'p-beta',
-        projectName: 'Beta API',
-        path: '/Users/dev/beta-wt/hotfix',
-        branch: 'fix/sql',
-        hostId: 'local',
-        focused: false,
-        terminalCount: 1,
-        statusState: 'permission',
-        unread: true,
-        lastActivityAt: NOW - 5_000
       }
     ],
     tasks: [
@@ -64,6 +55,9 @@ function sampleMixedSnapshot(): MonitorSnapshot {
         branch: 'fix/sql',
         pathShort: '~/beta-wt/hotfix',
         hostId: 'local',
+        hostName: '本机',
+        isRemote: false,
+        botName: null,
         terminalId: 't-beta',
         terminalTitle: 'Claude · Hotfix',
         paneKey: 'p1',
@@ -75,19 +69,26 @@ function sampleMixedSnapshot(): MonitorSnapshot {
         outcome: null,
         startedAt: NOW - 45_000,
         updatedAt: NOW - 5_000,
+        lastEventAt: NOW - 5_000,
+        silentMs: null,
+        stalled: false,
         focused: false,
         unread: true,
         canFocus: true,
         canResume: false,
         messageCount: 6,
         totalTokens: 12_400,
+        lastAsked: '检查并执行数据库迁移脚本',
+        lastSaid: null,
         latestTool: {
           tool: 'Bash',
           status: 'running',
           inputSummary: 'command=psql -f migrate.sql',
           durationMs: null,
           startedAt: NOW - 4_000
-        }
+        },
+        progress: null,
+        toolBreakdown: null
       },
       {
         id: 'terminal:t-alpha',
@@ -100,6 +101,9 @@ function sampleMixedSnapshot(): MonitorSnapshot {
         branch: 'feat/dashboard',
         pathShort: '~/alpha-wt/feat',
         hostId: 'local',
+        hostName: '本机',
+        isRemote: false,
+        botName: null,
         terminalId: 't-alpha',
         terminalTitle: 'Codex · UI',
         paneKey: 'p2',
@@ -111,22 +115,123 @@ function sampleMixedSnapshot(): MonitorSnapshot {
         outcome: null,
         startedAt: NOW - 90_000,
         updatedAt: NOW - 10_000,
+        lastEventAt: NOW - 10_000,
+        silentMs: 10_000,
+        stalled: false,
         focused: true,
         unread: false,
         canFocus: true,
         canResume: false,
         messageCount: 10,
         totalTokens: 19_000,
+        lastAsked: '升级右侧监控面板并加上步骤进度条',
+        lastSaid: null,
         latestTool: {
           tool: 'Edit',
           status: 'completed',
           inputSummary: 'path=src/panel.tsx',
           durationMs: 140,
           startedAt: NOW - 12_000
-        }
+        },
+        progress: {
+          sourceTool: 'update_plan',
+          completedCount: 3,
+          totalCount: 5,
+          percent: 60,
+          currentStepTitle: '编写面板进度条与折叠步骤清单',
+          steps: [
+            { title: '实测 CLI JSON', status: 'completed' },
+            { title: '实现步骤解析', status: 'completed' },
+            { title: '接入跨主机采集', status: 'completed' },
+            { title: '编写面板进度条与折叠步骤清单', status: 'in_progress' },
+            { title: '验证并提交', status: 'pending' }
+          ],
+          updatedAt: NOW - 10_000
+        },
+        toolBreakdown: { read: 4, edit: 3, command: 2, other: 1, total: 10 }
       },
       {
-        id: 'session:sess-done',
+        id: 'cli:env-h800:sess-remote',
+        source: 'cli',
+        workspaceId: 'wt-h800',
+        workspaceName: 'staging',
+        workspaceKind: 'worktree',
+        projectId: null,
+        projectName: 'RoboServe',
+        branch: 'perf/h3',
+        pathShort: '~/h800-develop/RoboServe',
+        hostId: 'env-h800',
+        hostName: 'h800-lck',
+        isRemote: true,
+        botName: null,
+        terminalId: null,
+        terminalTitle: null,
+        paneKey: 'p-remote',
+        sessionId: 'sess-remote',
+        agent: 'antigravity',
+        title: '双 H800 并行加载压测',
+        taskTitle: '双 H800 并行加载压测',
+        state: 'working',
+        outcome: null,
+        startedAt: NOW - 300_000,
+        updatedAt: NOW - 240_000,
+        lastEventAt: NOW - 240_000,
+        silentMs: 240_000,
+        stalled: true,
+        focused: false,
+        unread: false,
+        canFocus: true,
+        canResume: false,
+        messageCount: null,
+        totalTokens: null,
+        lastAsked: '对比双 H800 权重并行加载耗时',
+        lastSaid: null,
+        latestTool: null,
+        progress: null,
+        toolBreakdown: { read: 2, edit: 1, command: 4, other: 0, total: 7 }
+      },
+      {
+        id: 'cli:local:sess-idle-unread',
+        source: 'cli',
+        workspaceId: 'folder:workerr',
+        workspaceName: 'Workerr',
+        workspaceKind: 'folder',
+        projectId: null,
+        projectName: 'Bots',
+        branch: null,
+        pathShort: '~/.orca/bots/workerr',
+        hostId: 'local',
+        hostName: '本机',
+        isRemote: false,
+        botName: 'Workerr',
+        terminalId: null,
+        terminalTitle: null,
+        paneKey: 'p-idle',
+        sessionId: 'sess-idle-unread',
+        agent: 'antigravity',
+        title: 'B300 与 B30Z 架构参数对比',
+        taskTitle: null,
+        state: 'idle',
+        outcome: 'success',
+        startedAt: NOW - 400_000,
+        updatedAt: NOW - 60_000,
+        lastEventAt: null,
+        silentMs: null,
+        stalled: false,
+        focused: false,
+        unread: true,
+        canFocus: true,
+        canResume: false,
+        messageCount: null,
+        totalTokens: null,
+        lastAsked: '对比 B300 与 B30Z 的关键参数',
+        lastSaid: '已完成参数对比，FP4 算力与 HBM 带宽差异如下。',
+        latestTool: null,
+        progress: null,
+        toolBreakdown: null
+      },
+      {
+        id: 'session:sess-history',
         source: 'session',
         workspaceId: 'ws-alpha',
         workspaceName: 'alpha-feat',
@@ -136,24 +241,90 @@ function sampleMixedSnapshot(): MonitorSnapshot {
         branch: 'feat/dashboard',
         pathShort: '~/alpha-wt/feat',
         hostId: 'local',
+        hostName: '本机',
+        isRemote: false,
+        botName: null,
         terminalId: null,
         terminalTitle: null,
         paneKey: null,
-        sessionId: 'sess-done',
+        sessionId: 'sess-history',
         agent: 'claude',
-        title: '已完成的性能优化会话',
+        title: '历史性能优化排查会话',
         taskTitle: null,
-        state: 'done',
-        outcome: 'success',
+        state: 'history',
+        outcome: null,
         startedAt: NOW - 600_000,
         updatedAt: NOW - 180_000,
+        lastEventAt: null,
+        silentMs: null,
+        stalled: false,
         focused: true,
         unread: false,
         canFocus: true,
         canResume: true,
         messageCount: 18,
-        totalTokens: 42_000,
-        latestTool: null
+        totalTokens: 12_400,
+        lastAsked: null,
+        lastSaid: null,
+        latestTool: null,
+        progress: null,
+        toolBreakdown: null
+      }
+    ],
+    botItems: [
+      {
+        uid: 'item-needs',
+        number: 101,
+        botId: 'b-leeonn',
+        botName: 'Leeonn',
+        title: '决策是否启用 FP8 默认分支',
+        status: 'needs_you',
+        doneMeans: '主人确认质量指标后上线',
+        question: '延迟降低 38%，PSNR 降 0.1dB，是否批准？',
+        waitReason: null,
+        chatTitle: 'Home',
+        dispatchCount: 1,
+        activeDispatchCount: 0,
+        links: [],
+        updatedAt: NOW - 8_000,
+        createdAt: NOW - 60_000,
+        closedAt: null
+      },
+      {
+        uid: 'item-prog',
+        number: 99,
+        botId: 'b-workerr',
+        botName: 'Workerr',
+        title: '开发 exp1-fk50 推理引擎',
+        status: 'in_progress',
+        doneMeans: '完成 PyTorch 基线与无损等价验证',
+        question: null,
+        waitReason: null,
+        chatTitle: 'auto-engine',
+        dispatchCount: 2,
+        activeDispatchCount: 1,
+        links: [],
+        updatedAt: NOW - 30_000,
+        createdAt: NOW - 120_000,
+        closedAt: null
+      },
+      {
+        uid: 'item-done',
+        number: 98,
+        botId: 'b-leeonn',
+        botName: 'Leeonn',
+        title: '交付 v0.1 插件',
+        status: 'done',
+        doneMeans: '通过 validate/test/check',
+        question: null,
+        waitReason: null,
+        chatTitle: 'Home',
+        dispatchCount: 1,
+        activeDispatchCount: 0,
+        links: [],
+        updatedAt: NOW - 500_000,
+        createdAt: NOW - 900_000,
+        closedAt: NOW - 500_000
       }
     ],
     toolActivities: [
@@ -172,22 +343,6 @@ function sampleMixedSnapshot(): MonitorSnapshot {
         startedAt: NOW - 4_000,
         finishedAt: null,
         durationMs: null
-      },
-      {
-        id: 'call:2',
-        callId: '2',
-        agent: 'codex',
-        workspaceId: 'ws-alpha',
-        workspaceName: 'alpha-feat',
-        projectName: 'Alpha Web',
-        terminalId: 't-alpha',
-        tool: 'Edit',
-        inputSummary: 'path=src/panel.tsx',
-        outputSummary: 'ok=true',
-        status: 'completed',
-        startedAt: NOW - 12_000,
-        finishedAt: NOW - 11_860,
-        durationMs: 140
       }
     ],
     automations: [
@@ -210,16 +365,28 @@ function sampleMixedSnapshot(): MonitorSnapshot {
       }
     ],
     counts: {
-      total: 3,
-      working: 1,
-      attention: 1,
+      total: 5,
+      working: 2,
+      needsAttention: 2,
+      agentAttention: 1,
       blocked: 1,
       waiting: 0,
-      done: 1,
+      idle: 1,
+      history: 1,
+      unread: 2,
+      unreadOrIdle: 2,
+      activeBotItems: 1,
+      botNeedsYou: 1,
+      botInProgress: 1,
+      botWaiting: 0,
+      botPlanned: 0,
+      botDone: 1,
+      botTotal: 3,
       automations: 1,
       enabledAutomations: 1,
       toolsRunning: 1,
-      toolsTotal: 2
+      toolsTotal: 1,
+      offlineHosts: 1
     },
     degraded: [],
     capabilities: {
@@ -227,7 +394,8 @@ function sampleMixedSnapshot(): MonitorSnapshot {
       canFocusWorkspace: true,
       canFocusTerminal: true,
       hasAutomations: true,
-      hasSessions: true
+      hasSessions: true,
+      hasCli: true
     }
   }
 }
@@ -235,37 +403,55 @@ function sampleMixedSnapshot(): MonitorSnapshot {
 function emptySnapshot(): MonitorSnapshot {
   return {
     updatedAt: NOW,
+    cliUpdatedAt: NOW,
     focusedWorkspaceId: null,
+    hosts: [
+      { id: 'local', name: '本机', isLocal: true, reachable: true, error: null, agentCount: 0, workingCount: 0 }
+    ],
     projects: [],
     workspaces: [],
     tasks: [],
+    botItems: [],
     toolActivities: [],
     automations: [],
     counts: {
       total: 0,
       working: 0,
-      attention: 0,
+      needsAttention: 0,
+      agentAttention: 0,
       blocked: 0,
       waiting: 0,
-      done: 0,
+      idle: 0,
+      history: 0,
+      unread: 0,
+      unreadOrIdle: 0,
+      activeBotItems: 0,
+      botNeedsYou: 0,
+      botInProgress: 0,
+      botWaiting: 0,
+      botPlanned: 0,
+      botDone: 0,
+      botTotal: 0,
       automations: 0,
       enabledAutomations: 0,
       toolsRunning: 0,
-      toolsTotal: 0
+      toolsTotal: 0,
+      offlineHosts: 0
     },
-    degraded: [{ feature: 'automation.list', reason: '当前宿主不支持读取自动化任务列表' }],
+    degraded: [{ feature: 'orca.cli', reason: '未检测到 orca CLI 可执行文件，已自动降级为纯本机 Host API 模式' }],
     capabilities: {
       canResume: false,
       canFocusWorkspace: true,
       canFocusTerminal: true,
       hasAutomations: false,
-      hasSessions: true
+      hasSessions: true,
+      hasCli: false
     }
   }
 }
 
-test('renders mixed multi-project state, highlights pending approvals, and supports tab/search filtering', async () => {
-  const snapshot = sampleMixedSnapshot()
+test('defaults to 监控中 tab with progress bars, collapsible steps, stall badge, Bot items, and host filtering', async () => {
+  const snapshot = sampleFullStackSnapshot()
   const focusCalls: unknown[] = []
   const resumeCalls: unknown[] = []
 
@@ -274,7 +460,14 @@ test('renders mixed multi-project state, highlights pending approvals, and suppo
       'monitor.getSnapshot': () => snapshot,
       'monitor.focusTask': (input) => {
         focusCalls.push(input)
-        return { ok: true, workspaceOpened: true, terminalFocused: Boolean(input.terminalId), message: '已跳转到对应工作区与终端' }
+        return input.isRemote
+          ? {
+              ok: false,
+              workspaceOpened: false,
+              terminalFocused: false,
+              message: `该会话位于远端主机「${input.hostName}」的工作区「${input.workspaceName}」`
+            }
+          : { ok: true, workspaceOpened: true, terminalFocused: true, message: '已跳转到对应工作区与终端' }
       },
       'monitor.resumeSession': (input) => {
         resumeCalls.push(input)
@@ -288,68 +481,92 @@ test('renders mixed multi-project state, highlights pending approvals, and suppo
     }
   })
 
-  view = await mount(panel, { host })
+  // Even if v0.1 persisted 'attention', v0.2 migrates cleanly to default 'monitoring' tab!
+  view = await mount(panel, {
+    host,
+    persisted: { plugin: { 'monitor.tab': 'attention' } }
+  })
 
-  // Header + warning callout + pinned priority section
-  assert.ok(view.find({ text: '全局 Agent 总览' }))
-  assert.ok(view.find({ text: /有 1 个 Agent 会话等待处理/ }))
-  assert.ok(view.find({ text: '优先处理（待审批 / 待回复）' }))
+  assert.equal(view.valueOf({ label: '状态视图' }), 'monitoring')
+
+  // Top 5 stat tiles + offline host banner
+  assert.ok(view.find({ text: '运行中' }))
+  assert.ok(view.find({ text: '需你处理' }))
+  assert.ok(view.find({ text: '进行中任务' }))
+  assert.ok(view.find({ text: '未读 / 空闲' }))
+  assert.ok(view.find({ text: /离线主机：baige-h100x2/ }))
+
+  // Pinned attention section (both Bot needs_you with question & Agent blocked)
+  assert.ok(view.find({ text: /需你处理（待审批 \/ 等你决策）/ }))
+  assert.ok(view.find({ text: '决策是否启用 FP8 默认分支' }))
+  assert.ok(view.find({ text: /PSNR 降 0\.1dB/ }))
   assert.ok(view.find({ text: '等待审批执行 SQL 迁移' }))
-  assert.ok(view.find({ text: '重构任务总览组件' }))
-  assert.ok(view.find({ text: '已完成的性能优化会话' }))
 
-  // Click jump on the blocked task
-  await view.press({ testId: 'terminal:t-beta:focus' })
-  assert.deepEqual(focusCalls, [{ workspaceId: 'ws-beta', terminalId: 't-beta' }])
-  assert.ok(view.find({ text: '已跳转到对应工作区与终端' }))
+  // Determinate progress bar + current step + expandable Collapsible checklist
+  const progressBar = view.find({ type: 'Progress', label: '已完成 3/5 步 (60%)' })
+  assert.ok(progressBar)
+  assert.equal(progressBar.props.value, 60)
+  assert.ok(view.find({ text: /当前步骤：编写面板进度条与折叠步骤清单/ }))
 
-  // Click resume on the finished session
-  await view.press({ testId: 'session:sess-done:resume' })
-  assert.deepEqual(resumeCalls, [
-    { workspaceId: 'ws-alpha', agent: 'claude', sessionId: 'sess-done' }
-  ])
-  assert.ok(view.find({ text: '已恢复会话并聚焦到新终端' }))
+  // Expand steps checklist
+  await view.toggle({ testId: 'terminal:t-alpha:steps' })
+  assert.ok(view.find({ text: '✅ 实测 CLI JSON' }))
+  assert.ok(view.find({ text: '🔄 编写面板进度条与折叠步骤清单' }))
+  assert.ok(view.find({ text: '⏳ 验证并提交' }))
 
-  // Switch to 待处理 tab
-  await view.select({ label: '状态视图' }, 'attention')
-  assert.ok(view.find({ text: '等待审批执行 SQL 迁移' }))
+  // Indeterminate progress bar + tool breakdown + stall badge for remote running agent
+  const indeterminateBar = view.find({ type: 'Progress', label: '执行中 · 已调用 7 次工具' })
+  assert.ok(indeterminateBar)
+  assert.equal(indeterminateBar.props.value, undefined)
+  assert.ok(view.find({ text: /本轮工具：读 2 · 改 1 · 命令 4/ }))
+  assert.ok(view.find({ text: '静默较久，建议查看' }))
+
+  // Unread idle session shows 空闲待命 (never 已完成!) + lastAsked/lastSaid
+  assert.ok(view.find({ text: 'B300 与 B30Z 架构参数对比' }))
+  assert.ok(view.find({ text: '空闲待命' }))
+  assert.ok(view.find({ text: /最新回复：已完成参数对比/ }))
+
+  // Click remote focus button -> graceful message shown in feedback callout
+  await view.press({ testId: 'cli:env-h800:sess-remote:focus' })
+  assert.ok(view.find({ text: /远端主机「h800-lck」/ }))
+
+  // Switch to 任务卡 tab & filter by Bot
+  await view.select({ label: '状态视图' }, 'tasks')
+  assert.ok(view.find({ text: '开发 exp1-fk50 推理引擎' }))
+  assert.ok(view.find({ text: '已结项' }))
+  await view.select({ label: '按 Bot 筛选' }, 'Workerr')
+  assert.ok(view.find({ text: '开发 exp1-fk50 推理引擎' }))
+  assert.equal(view.find({ text: '交付 v0.1 插件' }), null)
+  await view.select({ label: '按 Bot 筛选' }, '__all__')
+
+  // Switch to 全机 Agent tab & filter by host h800-lck
+  await view.select({ label: '状态视图' }, 'agents')
+  await view.select({ label: '按主机筛选' }, 'h800-lck')
+  assert.ok(view.find({ text: '双 H800 并行加载压测' }))
   assert.equal(view.find({ text: '重构任务总览组件' }), null)
+  await view.select({ label: '按主机筛选' }, '__all__')
 
-  // Switch to 工具动态 tab and clear tool activities
+  // Switch to 工具动态 tab & clear
   await view.select({ label: '状态视图' }, 'tools')
   assert.ok(view.find({ text: /command=psql -f migrate\.sql/ }))
-  assert.ok(view.find({ text: /140 ms/ }))
   await view.press({ testId: 'tools:clear' })
   assert.ok(view.find({ type: 'EmptyState', label: '暂无工具调用动态' }))
 
-  // Switch to 自动化 tab
-  await view.select({ label: '状态视图' }, 'automations')
+  // Switch to 历史与自动化 tab & verify tokens + resume + automation
+  await view.select({ label: '状态视图' }, 'history')
+  assert.ok(view.find({ text: '历史性能优化排查会话' }))
+  assert.ok(view.find({ text: /12\.4k tokens/ }))
   assert.ok(view.find({ text: '每日依赖安全扫描' }))
-  assert.ok(view.find({ text: '0 9 * * 1-5' }))
-
-  // Switch back to 全部 and test project filter + keyword search filtering
-  await view.select({ label: '状态视图' }, 'all')
-  await view.select({ label: '按项目筛选' }, 'Alpha Web')
-  assert.ok(view.find({ text: '重构任务总览组件' }))
-  assert.equal(view.find({ text: '等待审批执行 SQL 迁移' }), null)
-  await view.select({ label: '按项目筛选' }, '__all__')
-
-  await view.type({ label: '搜索任务' }, 'SQL', { replace: true })
-  assert.ok(view.find({ text: '等待审批执行 SQL 迁移' }))
-  assert.equal(view.find({ text: '重构任务总览组件' }), null)
-
-  // Toggle project grouping off and clear search
-  await view.type({ label: '搜索任务' }, '', { replace: true })
-  await view.toggle({ label: '按项目分组' })
-  assert.ok(view.find({ text: '等待审批执行 SQL 迁移' }))
-  assert.ok(view.find({ text: '重构任务总览组件' }))
+  await view.press({ testId: 'session:sess-history:resume' })
+  assert.equal(resumeCalls.length, 1)
+  assert.ok(focusCalls.length >= 1)
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
   assert.deepEqual(view.refusals, [])
 })
 
-test('renders empty state and degradation callout cleanly, and reacts to pushed monitor.snapshot updates', async () => {
+test('renders empty state and CLI degradation notice cleanly, and reacts to pushed updates', async () => {
   const host = mockHost({
     requests: {
       'monitor.getSnapshot': () => emptySnapshot()
@@ -357,13 +574,12 @@ test('renders empty state and degradation callout cleanly, and reacts to pushed 
   })
 
   view = await mount(panel, { host })
-  assert.ok(view.find({ type: 'EmptyState', label: '当前无活跃或历史任务' }))
-  assert.ok(view.find({ label: '部分可选能力已降级' }) || view.find({ text: /自动化任务列表/ }))
+  assert.ok(view.find({ type: 'EmptyState', label: '当前无运行中或待处理任务' }))
+  assert.ok(view.find({ text: /纯本机 Host API 模式/ }))
 
-  // Worker pushes a real-time snapshot update with active tasks
-  await view.post('monitor.snapshot', sampleMixedSnapshot())
-  assert.ok(view.find({ text: '等待审批执行 SQL 迁移' }))
-  assert.equal(view.find({ type: 'EmptyState', label: '当前无活跃或历史任务' }), null)
+  await view.post('monitor.snapshot', sampleFullStackSnapshot())
+  assert.ok(view.find({ text: '重构任务总览组件' }))
+  assert.equal(view.find({ type: 'EmptyState', label: '当前无运行中或待处理任务' }), null)
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])

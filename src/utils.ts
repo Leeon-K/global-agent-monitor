@@ -1,8 +1,16 @@
 import type { JsonValue } from 'orca/host'
-import type { AgentState, AgentTaskItem, MonitorCounts } from './protocol'
+import type {
+  AgentState,
+  AgentTaskItem,
+  BotItem,
+  BotItemStatus,
+  MonitorCounts,
+  RawHostAgentState
+} from './protocol'
 
 export const MAX_TOOL_ACTIVITIES = 50
 export const MAX_SUMMARY_LENGTH = 120
+export const STALL_THRESHOLD_MS = 3 * 60 * 1000 // 3 minutes without tool/state updates while working
 
 export const RESUMABLE_AGENTS = [
   'claude',
@@ -39,6 +47,36 @@ const RESUMABLE_AGENT_SET = new Set<string>(RESUMABLE_AGENTS)
 
 export function isResumableAgent(agent: string | null | undefined): agent is ResumableAgent {
   return typeof agent === 'string' && RESUMABLE_AGENT_SET.has(agent)
+}
+
+/**
+ * Semantic mapping from raw Host API / CLI state to AgentState:
+ * Host API `done` means the agent finished a turn and is waiting for the next user prompt (`idle`),
+ * NOT that the overall user task is completed!
+ */
+export function mapRawAgentState(raw: RawHostAgentState | string | null | undefined): AgentState {
+  switch (raw) {
+    case 'working':
+    case 'running':
+      return 'working'
+    case 'blocked':
+      return 'blocked'
+    case 'waiting':
+    case 'permission':
+      return 'waiting'
+    case 'history':
+      return 'history'
+    case 'done':
+    case 'idle':
+    default:
+      return 'idle'
+  }
+}
+
+export function normalizeBranchName(raw: string | null | undefined): string | null {
+  if (!raw) return null
+  const cleaned = raw.trim().replace(/^refs\/heads\//, '')
+  return cleaned.length > 0 ? cleaned : null
 }
 
 const SENSITIVE_KEY_PATTERN =
@@ -165,8 +203,10 @@ export function statePriority(state: AgentState): number {
       return 1
     case 'working':
       return 2
-    case 'done':
+    case 'idle':
       return 3
+    case 'history':
+      return 4
   }
 }
 
@@ -174,16 +214,23 @@ function sourcePriority(source: AgentTaskItem['source']): number {
   switch (source) {
     case 'agent':
       return 0
-    case 'workspace':
+    case 'cli':
       return 1
-    case 'session':
+    case 'workspace':
       return 2
+    case 'session':
+      return 3
   }
 }
 
 export function compareTasks(a: AgentTaskItem, b: AgentTaskItem): number {
   const stateDiff = statePriority(a.state) - statePriority(b.state)
   if (stateDiff !== 0) return stateDiff
+
+  // Within idle sessions, bubble unread sessions up so user sees new replies first.
+  if (a.state === 'idle' && b.state === 'idle' && a.unread !== b.unread) {
+    return a.unread ? -1 : 1
+  }
 
   const sourceDiff = sourcePriority(a.source) - sourcePriority(b.source)
   if (sourceDiff !== 0) return sourceDiff
@@ -198,6 +245,30 @@ export function compareTasks(a: AgentTaskItem, b: AgentTaskItem): number {
   return a.title.localeCompare(b.title)
 }
 
+export function botItemStatusPriority(status: BotItemStatus): number {
+  switch (status) {
+    case 'needs_you':
+      return 0
+    case 'in_progress':
+      return 1
+    case 'waiting':
+      return 2
+    case 'planned':
+      return 3
+    case 'done':
+      return 4
+    case 'cancelled':
+      return 5
+  }
+}
+
+export function compareBotItems(a: BotItem, b: BotItem): number {
+  const statusDiff = botItemStatusPriority(a.status) - botItemStatusPriority(b.status)
+  if (statusDiff !== 0) return statusDiff
+  if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt
+  return a.title.localeCompare(b.title)
+}
+
 export function formatDurationMs(durationMs: number | null | undefined): string {
   if (durationMs === null || durationMs === undefined || !Number.isFinite(durationMs)) return ''
   if (durationMs < 1000) return `${Math.max(0, Math.round(durationMs))} ms`
@@ -207,43 +278,54 @@ export function formatDurationMs(durationMs: number | null | undefined): string 
   return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`
 }
 
+export function formatTokens(tokens: number | null | undefined): string | null {
+  if (tokens === null || tokens === undefined || tokens <= 0) return null
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M tokens`
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}k tokens`
+  return `${tokens} tokens`
+}
+
 export function buildStatusBarSummary(counts: MonitorCounts): {
   text: string
   icon: 'activity' | 'bell' | 'check'
   tone: 'neutral' | 'accent' | 'warning'
   tooltip: string
 } {
-  const tooltip = `运行中 ${counts.working} · 待处理 ${counts.attention} · 最近完成 ${counts.done} · 自动化 ${counts.automations}（点击切换右侧边栏）`
+  const tooltip = `运行中 ${counts.working} · 需你处理 ${counts.needsAttention} · 进行中任务 ${counts.activeBotItems} · 未读/空闲 ${counts.unreadOrIdle} · 自动化 ${counts.automations}（点击切换右侧边栏）`
 
-  if (counts.attention > 0) {
+  if (counts.needsAttention > 0) {
     const text =
       counts.working > 0
-        ? `待处理 ${counts.attention} · 运行中 ${counts.working}`
-        : `待处理 ${counts.attention}`
+        ? `待处理 ${counts.needsAttention} · 运行中 ${counts.working}`
+        : `待处理 ${counts.needsAttention}`
     return { text, icon: 'bell', tone: 'warning', tooltip }
   }
 
-  if (counts.working > 0) {
+  if (counts.working > 0 || counts.activeBotItems > 0) {
+    const text =
+      counts.activeBotItems > 0
+        ? `运行中 ${counts.working} · 任务 ${counts.activeBotItems}`
+        : `运行中 ${counts.working}`
     return {
-      text: `运行中 ${counts.working}`,
+      text,
       icon: 'activity',
-      tone: 'accent',
+      tone: counts.working > 0 ? 'accent' : 'neutral',
       tooltip
     }
   }
 
-  if (counts.done > 0) {
+  if (counts.unread > 0) {
     return {
-      text: `空闲 · 已完成 ${counts.done}`,
-      icon: 'check',
+      text: `未读 ${counts.unread} · 空闲 ${counts.idle}`,
+      icon: 'activity',
       tone: 'neutral',
       tooltip
     }
   }
 
   return {
-    text: 'Agent 空闲',
-    icon: 'activity',
+    text: counts.idle > 0 ? `空闲待命 ${counts.idle}` : 'Agent 空闲',
+    icon: 'check',
     tone: 'neutral',
     tooltip
   }

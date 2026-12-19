@@ -1,25 +1,44 @@
 import type { Disposable, HostCallError, OrcaWorkerApi } from 'orca/worker'
+import {
+  getActiveOrcaCliCollector,
+  type CliAgentEntry
+} from './orca-cli'
+import {
+  createEmptyToolBreakdown,
+  createIncrementalTaskState,
+  parseProgressFromToolCall,
+  recordToolInBreakdown,
+  type IncrementalTaskState
+} from './progress-parser'
 import type {
   AgentOutcome,
   AgentState,
   AgentTaskItem,
   AutomationItem,
+  BotItem,
+  HostStatus,
   MonitorCounts,
   MonitorSnapshot,
   ProjectSummary,
+  TaskProgress,
   TaskToolPreview,
   ToolActivityItem,
+  ToolBreakdown,
   WorkspaceStatusState,
   WorkspaceSummary
 } from './protocol'
 import {
   basenameFromPath,
   buildStatusBarSummary,
+  compareBotItems,
   compareTasks,
   isResumableAgent,
   isToolOutputError,
+  mapRawAgentState,
   MAX_TOOL_ACTIVITIES,
+  normalizeBranchName,
   shortenPath,
+  STALL_THRESHOLD_MS,
   summarizeToolPayload,
   truncateText
 } from './utils'
@@ -29,6 +48,7 @@ const OPEN_COMMAND_ID = 'global-agent-monitor.open'
 const MAX_QUERIED_WORKSPACES = 24
 const MAX_HISTORY_SESSIONS = 25
 const QUERY_BATCH_SIZE = 6
+const CLI_REFRESH_INTERVAL_MS = 18_000
 
 interface LiveAgentRecord {
   key: string
@@ -41,6 +61,7 @@ interface LiveAgentRecord {
   outcome: AgentOutcome | null
   startedAt: number | null
   updatedAt: number
+  lastEventAt: number
   sessionId: string | null
   taskTitle: string | null
 }
@@ -60,6 +81,7 @@ interface SessionRecord {
 }
 
 let activeDisposables: Disposable[] = []
+let activeRefreshTimer: ReturnType<typeof setInterval> | null = null
 
 function errorCodeOf(error: unknown): string {
   if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'string') {
@@ -100,7 +122,8 @@ function mapWorkspaceStatusToAgentState(status: WorkspaceStatusState | null): Ag
     case 'working':
       return 'working'
     case 'done':
-      return 'done'
+      // Turn ended -> idle standby, NEVER labelled "已完成"
+      return 'idle'
     default:
       return null
   }
@@ -113,9 +136,22 @@ function mapAgentStateToWorkspaceStatus(state: AgentState): WorkspaceStatusState
       return 'permission'
     case 'working':
       return 'working'
-    case 'done':
+    case 'idle':
+    case 'history':
       return 'done'
   }
+}
+
+function buildTargetKeys(
+  terminalId: string | null | undefined,
+  workspaceId: string | null | undefined,
+  agent: string | null | undefined
+): string[] {
+  const keys: string[] = []
+  if (terminalId) keys.push(`terminal:${terminalId}`)
+  if (workspaceId && agent) keys.push(`ws:${workspaceId}:agent:${agent}`)
+  if (workspaceId) keys.push(`ws:${workspaceId}`)
+  return keys
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
@@ -130,6 +166,30 @@ export default function activate(orca: OrcaWorkerApi): void {
   const terminalToWorkspace = new Map<string, string>()
   const liveAgents = new Map<string, LiveAgentRecord>()
   const sessions = new Map<string, SessionRecord>()
+
+  // Telemetry & progress tracking (bound by terminalId / workspaceId+agent / workspaceId)
+  const progressByTarget = new Map<string, TaskProgress>()
+  const incrementalTasksByTarget = new Map<string, IncrementalTaskState>()
+  const toolBreakdownByTarget = new Map<string, ToolBreakdown>()
+  const lastToolEventByTarget = new Map<string, number>()
+
+  // Cross-host & Bot Items state collected from `orca` CLI
+  let cliAgents: CliAgentEntry[] = []
+  let cliBotItems: BotItem[] = []
+  let cliHosts: HostStatus[] = [
+    {
+      id: 'local',
+      name: '本机',
+      isLocal: true,
+      reachable: true,
+      error: null,
+      agentCount: 0,
+      workingCount: 0
+    }
+  ]
+  let cliAvailable = true
+  let cliUpdatedAt: number | null = null
+
   let automations: AutomationItem[] = []
   let toolActivities: ToolActivityItem[] = []
   let focusedWorkspaceId: string | null = null
@@ -137,6 +197,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   let initialized = false
   let refreshPromise: Promise<MonitorSnapshot> | null = null
+  let cliRefreshPromise: Promise<void> | null = null
   let toolSeq = 0
 
   const supportsMinor = (minMinor: number): boolean =>
@@ -150,7 +211,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     degradedMap.delete(feature)
   }
 
-  const resolveWorkspaceId = (rawId: string | null | undefined, path?: string): string | null => {
+  const resolveWorkspaceId = (rawId: string | null | undefined, path?: string | null): string | null => {
     if (rawId) {
       if (workspaces.has(rawId)) return rawId
       const aliased = workspaceAliases.get(rawId)
@@ -178,6 +239,31 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
     return best
+  }
+
+  const lookupTelemetry = <T>(
+    map: Map<string, T>,
+    terminalId: string | null,
+    workspaceId: string | null,
+    agent: string | null
+  ): T | null => {
+    for (const key of buildTargetKeys(terminalId, workspaceId, agent)) {
+      const found = map.get(key)
+      if (found !== undefined) return found
+    }
+    return null
+  }
+
+  const clearTurnTelemetry = (
+    terminalId: string | null,
+    workspaceId: string | null,
+    agent: string | null
+  ): void => {
+    for (const key of buildTargetKeys(terminalId, workspaceId, agent)) {
+      toolBreakdownByTarget.delete(key)
+      progressByTarget.delete(key)
+      incrementalTasksByTarget.delete(key)
+    }
   }
 
   const findLatestToolForTask = (
@@ -212,6 +298,63 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  const computeStallInfo = (
+    state: AgentState,
+    lastEventAt: number | null,
+    now: number
+  ): { silentMs: number | null; stalled: boolean } => {
+    if (state !== 'working' || lastEventAt === null) {
+      return { silentMs: null, stalled: false }
+    }
+    const silentMs = Math.max(0, now - lastEventAt)
+    return {
+      silentMs,
+      stalled: silentMs >= STALL_THRESHOLD_MS
+    }
+  }
+
+  const refreshCliData = async (force: boolean): Promise<void> => {
+    const now = Date.now()
+    if (!force && cliUpdatedAt !== null && now - cliUpdatedAt < CLI_REFRESH_INTERVAL_MS) {
+      return
+    }
+    if (cliRefreshPromise) return cliRefreshPromise
+
+    cliRefreshPromise = (async () => {
+      try {
+        const collector = getActiveOrcaCliCollector()
+        const result = await collector.collect()
+        cliAvailable = result.available
+        cliUpdatedAt = result.collectedAt
+        if (result.available) {
+          clearDegraded('orca.cli')
+          cliAgents = result.agents
+          cliBotItems = result.botItems
+          cliHosts = result.hosts
+        } else {
+          cliAgents = []
+          cliBotItems = []
+          cliHosts = result.hosts
+          if (result.degradedReason) {
+            recordDegraded('orca.cli', result.degradedReason)
+          }
+        }
+      } catch (err: unknown) {
+        cliAvailable = false
+        recordDegraded(
+          'orca.cli',
+          `orca CLI 采集异常（${errorMessageOf(err)}），已降级为纯本机 Host API 模式`
+        )
+      }
+    })()
+
+    try {
+      await cliRefreshPromise
+    } finally {
+      cliRefreshPromise = null
+    }
+  }
+
   const buildSnapshot = (): MonitorSnapshot => {
     const now = Date.now()
     const canResumeCap = orca.host.has('agent.resume')
@@ -220,14 +363,32 @@ export default function activate(orca: OrcaWorkerApi): void {
     const tasks: AgentTaskItem[] = []
     const workspacesWithLiveAgents = new Set<string>()
     const representedSessionIds = new Set<string>()
+    const consumedCliKeys = new Set<string>()
 
-    // 1. Live agents from agents.list and agent.status.changed events
+    // Index local CLI agents for enrichment/dedup with Host API liveAgents
+    const localCliBySession = new Map<string, CliAgentEntry>()
+    const localCliByTerminal = new Map<string, CliAgentEntry>()
+    const localCliByPane = new Map<string, CliAgentEntry>()
+    for (const cli of cliAgents) {
+      if (cli.isRemote) continue
+      if (cli.sessionId) localCliBySession.set(cli.sessionId, cli)
+      if (cli.terminalId) localCliByTerminal.set(cli.terminalId, cli)
+      if (cli.paneKey) localCliByPane.set(cli.paneKey, cli)
+    }
+
+    // 1. Live agents from Host API (`agents.list` and `agent.status.changed`)
     for (const record of liveAgents.values()) {
       const wsId = resolveWorkspaceId(record.workspaceId)
       const ws = wsId ? workspaces.get(wsId) : undefined
       const project = ws?.projectId ? projects.get(ws.projectId) : undefined
       const session = record.sessionId ? sessions.get(record.sessionId) : undefined
 
+      const matchedCli =
+        (record.sessionId ? localCliBySession.get(record.sessionId) : undefined) ??
+        (record.terminalId ? localCliByTerminal.get(record.terminalId) : undefined) ??
+        (record.paneKey ? localCliByPane.get(record.paneKey) : undefined)
+
+      if (matchedCli) consumedCliKeys.add(matchedCli.key)
       if (wsId) workspacesWithLiveAgents.add(wsId)
       if (record.sessionId) representedSessionIds.add(record.sessionId)
 
@@ -236,56 +397,193 @@ export default function activate(orca: OrcaWorkerApi): void {
           ? (terminalsByWorkspace.get(wsId)?.get(record.terminalId) ?? null)
           : null
 
+      const agentName = record.agent ?? matchedCli?.agent ?? session?.agent ?? null
       const title =
         record.taskTitle ||
+        matchedCli?.taskTitle ||
         record.title ||
+        matchedCli?.title ||
         session?.title ||
         termTitle ||
-        (record.agent ? `${record.agent} 会话` : ws ? `${ws.name} Agent` : '未命名 Agent 会话')
+        (agentName ? `${agentName} 会话` : ws ? `${ws.name} Agent` : '未命名 Agent 会话')
 
-      const agentName = record.agent ?? session?.agent ?? null
+      const progress = lookupTelemetry(progressByTarget, record.terminalId, wsId, agentName)
+      const toolBreakdown = lookupTelemetry(toolBreakdownByTarget, record.terminalId, wsId, agentName)
+      const hookLastEvent = lookupTelemetry(lastToolEventByTarget, record.terminalId, wsId, agentName)
+
+      const latestTool =
+        findLatestToolForTask(record.terminalId, wsId, agentName) ??
+        (matchedCli?.toolName
+          ? {
+              tool: matchedCli.toolName,
+              status: record.state === 'working' ? ('running' as const) : ('completed' as const),
+              inputSummary: matchedCli.toolInputSummary ?? '无参数',
+              durationMs: null,
+              startedAt: matchedCli.updatedAt
+            }
+          : null)
+
+      const lastEventAt = Math.max(
+        hookLastEvent ?? 0,
+        record.lastEventAt,
+        record.updatedAt,
+        matchedCli?.updatedAt ?? 0,
+        record.startedAt ?? 0
+      ) || null
+      const { silentMs, stalled } = computeStallInfo(record.state, lastEventAt, now)
 
       tasks.push({
         id: record.key,
         source: 'agent',
         workspaceId: wsId,
-        workspaceName: ws?.name ?? (wsId ? wsId : '未关联工作区'),
-        workspaceKind: ws?.kind ?? null,
+        workspaceName: ws?.name ?? matchedCli?.workspaceName ?? (wsId ? wsId : '未关联工作区'),
+        workspaceKind: ws?.kind ?? matchedCli?.workspaceKind ?? null,
         projectId: ws?.projectId ?? null,
-        projectName: project?.name ?? ws?.projectName ?? '未分组项目',
-        branch: ws?.branch ?? session?.branch ?? null,
-        pathShort: shortenPath(ws?.path),
-        hostId: ws?.hostId ?? session?.hostId ?? null,
+        projectName: project?.name ?? ws?.projectName ?? matchedCli?.repoName ?? '未分组项目',
+        branch: normalizeBranchName(ws?.branch ?? matchedCli?.branch ?? session?.branch),
+        pathShort: shortenPath(ws?.path ?? matchedCli?.path),
+        hostId: 'local',
+        hostName: '本机',
+        isRemote: false,
+        botName: matchedCli?.botName ?? null,
         terminalId: record.terminalId,
         terminalTitle: termTitle,
-        paneKey: record.paneKey,
-        sessionId: record.sessionId,
+        paneKey: record.paneKey ?? matchedCli?.paneKey ?? null,
+        sessionId: record.sessionId ?? matchedCli?.sessionId ?? null,
         agent: agentName,
         title,
-        taskTitle: record.taskTitle,
+        taskTitle: record.taskTitle ?? matchedCli?.taskTitle ?? null,
         state: record.state,
-        outcome: record.outcome,
-        startedAt: record.startedAt,
-        updatedAt: record.updatedAt,
+        outcome: record.outcome ?? matchedCli?.outcome ?? null,
+        startedAt: record.startedAt ?? matchedCli?.startedAt ?? null,
+        updatedAt: Math.max(record.updatedAt, matchedCli?.updatedAt ?? 0),
+        lastEventAt,
+        silentMs,
+        stalled,
         focused: Boolean(wsId && wsId === focusedWorkspaceId),
-        unread: Boolean(ws?.unread),
+        unread: Boolean(ws?.unread || matchedCli?.unread),
         canFocus: Boolean(
           (wsId && canFocusWorkspace) || (record.terminalId && canFocusTerminal)
         ),
         canResume: Boolean(
           canResumeCap &&
-            record.state === 'done' &&
+            record.state === 'idle' &&
             wsId &&
             record.sessionId &&
             isResumableAgent(agentName)
         ),
         messageCount: session?.messageCount ?? null,
         totalTokens: session?.totalTokens ?? null,
-        latestTool: findLatestToolForTask(record.terminalId, wsId, agentName)
+        lastAsked: matchedCli?.lastAsked ?? null,
+        lastSaid: matchedCli?.lastSaid ?? null,
+        latestTool,
+        progress,
+        toolBreakdown
       })
     }
 
-    // 2. Fallback synthesis from workspace.list({ includeStatus: true }) for workspaces without live agent rows
+    // 2. Remaining CLI agents (local structured sessions like Antigravity/Bot chats + ALL remote GPU host agents)
+    for (const cli of cliAgents) {
+      if (consumedCliKeys.has(cli.key)) continue
+
+      const resolvedLocalWsId = !cli.isRemote
+        ? resolveWorkspaceId(cli.worktreeId, cli.path)
+        : null
+      const localWs = resolvedLocalWsId ? workspaces.get(resolvedLocalWsId) : undefined
+      const localProject = localWs?.projectId ? projects.get(localWs.projectId) : undefined
+      const session = cli.sessionId ? sessions.get(cli.sessionId) : undefined
+
+      if (localWs) workspacesWithLiveAgents.add(localWs.id)
+      if (cli.sessionId) representedSessionIds.add(cli.sessionId)
+
+      const progress = !cli.isRemote
+        ? lookupTelemetry(progressByTarget, cli.terminalId, resolvedLocalWsId, cli.agent)
+        : null
+      const toolBreakdown = !cli.isRemote
+        ? lookupTelemetry(toolBreakdownByTarget, cli.terminalId, resolvedLocalWsId, cli.agent)
+        : null
+      const hookLastEvent = !cli.isRemote
+        ? lookupTelemetry(lastToolEventByTarget, cli.terminalId, resolvedLocalWsId, cli.agent)
+        : null
+
+      const hookLatestTool = !cli.isRemote
+        ? findLatestToolForTask(cli.terminalId, resolvedLocalWsId, cli.agent)
+        : null
+      const latestTool: TaskToolPreview | null =
+        hookLatestTool ??
+        (cli.toolName
+          ? {
+              tool: cli.toolName,
+              status: cli.state === 'working' ? 'running' : 'completed',
+              inputSummary: cli.toolInputSummary ?? '无参数',
+              durationMs: null,
+              startedAt: cli.updatedAt
+            }
+          : null)
+
+      const lastEventAt =
+        Math.max(hookLastEvent ?? 0, cli.updatedAt, cli.startedAt ?? 0) || null
+      const { silentMs, stalled } = computeStallInfo(cli.state, lastEventAt, now)
+
+      const wsIdForTask = localWs?.id ?? cli.worktreeId
+
+      tasks.push({
+        id: cli.key,
+        source: 'cli',
+        workspaceId: wsIdForTask,
+        workspaceName: localWs?.name ?? cli.workspaceName,
+        workspaceKind: localWs?.kind ?? cli.workspaceKind,
+        projectId: localWs?.projectId ?? null,
+        projectName: localProject?.name ?? localWs?.projectName ?? cli.repoName,
+        branch: normalizeBranchName(cli.branch ?? localWs?.branch ?? session?.branch),
+        pathShort: shortenPath(cli.path ?? localWs?.path),
+        hostId: cli.hostId,
+        hostName: cli.hostName,
+        isRemote: cli.isRemote,
+        botName: cli.botName,
+        terminalId: cli.terminalId,
+        terminalTitle:
+          cli.terminalId && localWs
+            ? (terminalsByWorkspace.get(localWs.id)?.get(cli.terminalId) ?? null)
+            : null,
+        paneKey: cli.paneKey,
+        sessionId: cli.sessionId,
+        agent: cli.agent,
+        title: cli.title,
+        taskTitle: cli.taskTitle,
+        state: cli.state,
+        outcome: cli.outcome,
+        startedAt: cli.startedAt,
+        updatedAt: cli.updatedAt,
+        lastEventAt,
+        silentMs,
+        stalled,
+        focused: Boolean(!cli.isRemote && localWs && localWs.id === focusedWorkspaceId),
+        unread: cli.unread,
+        canFocus: cli.isRemote
+          ? true
+          : Boolean(
+              (localWs && canFocusWorkspace) || (cli.terminalId && canFocusTerminal)
+            ),
+        canResume: Boolean(
+          !cli.isRemote &&
+            canResumeCap &&
+            cli.state === 'idle' &&
+            localWs &&
+            cli.sessionId &&
+            isResumableAgent(cli.agent)
+        ),
+        messageCount: session?.messageCount ?? null,
+        totalTokens: session?.totalTokens ?? null,
+        lastAsked: cli.lastAsked,
+        lastSaid: cli.lastSaid,
+        latestTool,
+        progress,
+        toolBreakdown
+      })
+    }
+
+    // 3. Fallback synthesis from workspace.list({ includeStatus: true }) for workspaces without live/CLI agent rows
     for (const ws of workspaces.values()) {
       if (workspacesWithLiveAgents.has(ws.id)) continue
       const mappedState = mapWorkspaceStatusToAgentState(ws.statusState)
@@ -302,6 +600,12 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       }
 
+      const progress = lookupTelemetry(progressByTarget, firstTerminalId, ws.id, null)
+      const toolBreakdown = lookupTelemetry(toolBreakdownByTarget, firstTerminalId, ws.id, null)
+      const hookLastEvent = lookupTelemetry(lastToolEventByTarget, firstTerminalId, ws.id, null)
+      const lastEventAt = Math.max(hookLastEvent ?? 0, ws.lastActivityAt ?? 0) || null
+      const { silentMs, stalled } = computeStallInfo(mappedState, lastEventAt, now)
+
       tasks.push({
         id: `workspace:${ws.id}`,
         source: 'workspace',
@@ -310,9 +614,12 @@ export default function activate(orca: OrcaWorkerApi): void {
         workspaceKind: ws.kind,
         projectId: ws.projectId,
         projectName: ws.projectName,
-        branch: ws.branch,
+        branch: normalizeBranchName(ws.branch),
         pathShort: shortenPath(ws.path),
-        hostId: ws.hostId,
+        hostId: ws.hostId ?? 'local',
+        hostName: ws.hostId && ws.hostId !== 'local' ? ws.hostId : '本机',
+        isRemote: Boolean(ws.hostId && ws.hostId !== 'local'),
+        botName: null,
         terminalId: firstTerminalId,
         terminalTitle: firstTerminalTitle,
         paneKey: null,
@@ -324,17 +631,24 @@ export default function activate(orca: OrcaWorkerApi): void {
         outcome: null,
         startedAt: ws.lastActivityAt,
         updatedAt: ws.lastActivityAt ?? now,
+        lastEventAt,
+        silentMs,
+        stalled,
         focused: ws.id === focusedWorkspaceId,
         unread: ws.unread,
         canFocus: Boolean(canFocusWorkspace || (firstTerminalId && canFocusTerminal)),
         canResume: false,
         messageCount: null,
         totalTokens: null,
-        latestTool: findLatestToolForTask(firstTerminalId, ws.id, null)
+        lastAsked: null,
+        lastSaid: null,
+        latestTool: findLatestToolForTask(firstTerminalId, ws.id, null),
+        progress,
+        toolBreakdown
       })
     }
 
-    // 3. Recent sessions from agent.listSessions not already represented by a live agent
+    // 4. Historical sessions from `agent.listSessions` not already represented above
     const sortedSessions = Array.from(sessions.values())
       .filter((s) => !representedSessionIds.has(s.sessionId))
       .sort((a, b) => b.updatedAt - a.updatedAt)
@@ -344,7 +658,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       const wsId = resolveWorkspaceId(session.workspaceId)
       const ws = wsId ? workspaces.get(wsId) : undefined
       const project = ws?.projectId ? projects.get(ws.projectId) : undefined
-      const state: AgentState = session.running ? 'working' : 'done'
+      const state: AgentState = session.running ? 'working' : 'history'
+      const lastEventAt = session.running ? session.updatedAt : null
+      const { silentMs, stalled } = computeStallInfo(state, lastEventAt, now)
 
       tasks.push({
         id: `session:${session.sessionId}`,
@@ -354,9 +670,12 @@ export default function activate(orca: OrcaWorkerApi): void {
         workspaceKind: ws?.kind ?? null,
         projectId: ws?.projectId ?? null,
         projectName: project?.name ?? ws?.projectName ?? '历史会话',
-        branch: session.branch ?? ws?.branch ?? null,
+        branch: normalizeBranchName(session.branch ?? ws?.branch),
         pathShort: shortenPath(ws?.path),
-        hostId: session.hostId ?? ws?.hostId ?? null,
+        hostId: session.hostId || ws?.hostId || 'local',
+        hostName: session.hostId && session.hostId !== 'local' ? session.hostId : '本机',
+        isRemote: Boolean(session.hostId && session.hostId !== 'local'),
+        botName: null,
         terminalId: null,
         terminalTitle: null,
         paneKey: null,
@@ -368,6 +687,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         outcome: null,
         startedAt: session.createdAt,
         updatedAt: session.updatedAt,
+        lastEventAt,
+        silentMs,
+        stalled,
         focused: Boolean(wsId && wsId === focusedWorkspaceId),
         unread: false,
         canFocus: Boolean(wsId && canFocusWorkspace),
@@ -376,34 +698,118 @@ export default function activate(orca: OrcaWorkerApi): void {
         ),
         messageCount: session.messageCount,
         totalTokens: session.totalTokens,
-        latestTool: null
+        lastAsked: null,
+        lastSaid: null,
+        latestTool: null,
+        progress: null,
+        toolBreakdown: null
       })
     }
 
     tasks.sort(compareTasks)
 
+    // Reconcile per-host counts from merged tasks (excluding history sessions)
+    const hostMap = new Map<string, HostStatus>()
+    for (const h of cliHosts) {
+      hostMap.set(h.id, { ...h, agentCount: 0, workingCount: 0 })
+    }
+    if (!hostMap.has('local')) {
+      hostMap.set('local', {
+        id: 'local',
+        name: '本机',
+        isLocal: true,
+        reachable: true,
+        error: null,
+        agentCount: 0,
+        workingCount: 0
+      })
+    }
+
     let working = 0
     let blocked = 0
     let waiting = 0
-    let done = 0
+    let idle = 0
+    let history = 0
+    let unread = 0
+    let unreadOrIdle = 0
+
     for (const task of tasks) {
       if (task.state === 'working') working++
       else if (task.state === 'blocked') blocked++
       else if (task.state === 'waiting') waiting++
-      else done++
+      else if (task.state === 'idle') idle++
+      else history++
+
+      if (task.unread) unread++
+      if (task.state === 'idle' || task.unread) unreadOrIdle++
+
+      if (task.state !== 'history') {
+        let hostEntry = hostMap.get(task.hostId)
+        if (!hostEntry) {
+          hostEntry = {
+            id: task.hostId,
+            name: task.hostName,
+            isLocal: !task.isRemote,
+            reachable: true,
+            error: null,
+            agentCount: 0,
+            workingCount: 0
+          }
+          hostMap.set(task.hostId, hostEntry)
+        }
+        hostEntry.agentCount += 1
+        if (task.state === 'working') hostEntry.workingCount += 1
+      }
     }
+
+    const sortedBotItems = cliBotItems.slice().sort(compareBotItems)
+    let botNeedsYou = 0
+    let botInProgress = 0
+    let botWaiting = 0
+    let botPlanned = 0
+    let botDone = 0
+    for (const item of sortedBotItems) {
+      if (item.status === 'needs_you') botNeedsYou++
+      else if (item.status === 'in_progress') botInProgress++
+      else if (item.status === 'waiting') botWaiting++
+      else if (item.status === 'planned') botPlanned++
+      else botDone++
+    }
+
+    const hosts = Array.from(hostMap.values()).sort((a, b) => {
+      if (a.isLocal !== b.isLocal) return a.isLocal ? -1 : 1
+      if (a.reachable !== b.reachable) return a.reachable ? -1 : 1
+      return a.name.localeCompare(b.name)
+    })
+
+    const agentAttention = blocked + waiting
+    const needsAttention = agentAttention + botNeedsYou
+    const activeBotItems = botInProgress + botWaiting
+    const offlineHosts = hosts.filter((h) => !h.reachable).length
 
     const counts: MonitorCounts = {
       total: tasks.length,
       working,
-      attention: blocked + waiting,
+      needsAttention,
+      agentAttention,
       blocked,
       waiting,
-      done,
+      idle,
+      history,
+      unread,
+      unreadOrIdle,
+      activeBotItems,
+      botNeedsYou,
+      botInProgress,
+      botWaiting,
+      botPlanned,
+      botDone,
+      botTotal: sortedBotItems.length,
       automations: automations.length,
       enabledAutomations: automations.filter((item) => item.enabled).length,
       toolsRunning: toolActivities.filter((item) => item.status === 'running').length,
-      toolsTotal: toolActivities.length
+      toolsTotal: toolActivities.length,
+      offlineHosts
     }
 
     const projectList = Array.from(projects.values()).sort((a, b) => a.name.localeCompare(b.name))
@@ -414,10 +820,13 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     return {
       updatedAt: now,
+      cliUpdatedAt,
       focusedWorkspaceId,
+      hosts,
       projects: projectList,
       workspaces: workspaceList,
       tasks,
+      botItems: sortedBotItems,
       toolActivities: toolActivities.slice(0, MAX_TOOL_ACTIVITIES),
       automations: automations.slice(),
       counts,
@@ -427,7 +836,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         canFocusWorkspace,
         canFocusTerminal,
         hasAutomations: orca.host.has('automation.list') && !degradedMap.has('automation.list'),
-        hasSessions: orca.host.has('agent.listSessions') && !degradedMap.has('agent.listSessions')
+        hasSessions: orca.host.has('agent.listSessions') && !degradedMap.has('agent.listSessions'),
+        hasCli: cliAvailable
       }
     }
   }
@@ -459,11 +869,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     return snapshot
   }
 
-  const refreshAll = async (): Promise<MonitorSnapshot> => {
+  const refreshAll = async (options?: { forceCli?: boolean }): Promise<MonitorSnapshot> => {
     if (refreshPromise) return refreshPromise
 
     refreshPromise = (async () => {
-      // 1. Fetch projects, workspaces, focused context, sessions, and automations in parallel
+      const cliTask = refreshCliData(Boolean(options?.forceCli))
+
       const projectsTask = orca.host.has('project.list')
         ? orca.host
             .call('project.list')
@@ -548,9 +959,15 @@ export default function activate(orca: OrcaWorkerApi): void {
           )
 
       const [projectsRes, workspacesRes, contextRes, sessionsRes, automationsRes] =
-        await Promise.all([projectsTask, workspacesTask, contextTask, sessionsTask, automationsTask])
+        await Promise.all([
+          projectsTask,
+          workspacesTask,
+          contextTask,
+          sessionsTask,
+          automationsTask
+        ])
 
-      // 2. Populate projects
+      // Populate projects
       projects.clear()
       if (projectsRes) {
         for (const p of projectsRes.projects) {
@@ -565,7 +982,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       }
 
-      // 3. Populate workspaces & focused context
+      // Populate workspaces & focused context
       focusedWorkspaceId = contextRes?.workspaceId ?? null
       workspaces.clear()
       pathToWorkspace.clear()
@@ -583,7 +1000,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             projectId: w.projectId ?? null,
             projectName,
             path: w.path,
-            branch: w.branch,
+            branch: normalizeBranchName(w.branch),
             hostId: w.hostId,
             focused: w.id === focusedWorkspaceId,
             terminalCount: w.status?.terminalCount ?? 0,
@@ -606,8 +1023,8 @@ export default function activate(orca: OrcaWorkerApi): void {
             projectId: null,
             projectName: '当前工作区',
             path: '',
-            branch: contextRes.branch || null,
-            hostId: null,
+            branch: normalizeBranchName(contextRes.branch),
+            hostId: 'local',
             focused: true,
             terminalCount: contextRes.terminals.length,
             statusState: null,
@@ -629,7 +1046,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         terminalsByWorkspace.set(ctxWsId, termMap)
       }
 
-      // 4. Populate sessions
+      // Populate sessions
       sessions.clear()
       if (sessionsRes) {
         for (const s of sessionsRes.sessions) {
@@ -639,7 +1056,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             title: s.title,
             workspaceId: s.workspaceId,
             hostId: s.hostId,
-            branch: s.branch,
+            branch: normalizeBranchName(s.branch),
             createdAt: s.createdAt,
             updatedAt: s.updatedAt,
             messageCount: s.messageCount,
@@ -649,7 +1066,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       }
 
-      // 5. Populate automations
+      // Populate automations
       if (automationsRes) {
         automations = automationsRes.automations.map((a) => {
           const project = a.projectId ? projects.get(a.projectId) : undefined
@@ -676,7 +1093,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         automations = []
       }
 
-      // 6. Query terminal.list for active/focused workspaces to enrich titles & focus handles
+      // Query terminal.list for active/focused workspaces
       const activeWorkspaces = Array.from(workspaces.values())
         .filter(
           (w) =>
@@ -717,7 +1134,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         })
       }
 
-      // 7. Query agents.list across workspaces (Host API 1.10+) or focused workspace fallback
+      // Query agents.list across workspaces
       const previousLive = new Map(liveAgents)
       liveAgents.clear()
 
@@ -731,7 +1148,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             terminalId: string | null
             title: string | null
             agent: string | null
-            state: AgentState
+            state: 'working' | 'blocked' | 'waiting' | 'done'
             stateStartedAt: number
             sessionId?: string | null
             task?: { title: string } | null
@@ -754,6 +1171,7 @@ export default function activate(orca: OrcaWorkerApi): void {
                 : `agent:${resolvedWsId ?? 'focused'}:${index}`
 
             const prev = previousLive.get(key)
+            const mappedState = mapRawAgentState(item.state)
             liveAgents.set(key, {
               key,
               workspaceId: resolvedWsId,
@@ -761,10 +1179,11 @@ export default function activate(orca: OrcaWorkerApi): void {
               paneKey: prev?.paneKey ?? null,
               title: item.title,
               agent: item.agent,
-              state: item.state,
+              state: mappedState,
               outcome: prev?.outcome ?? null,
               startedAt: item.stateStartedAt,
               updatedAt: Math.max(item.stateStartedAt, prev?.updatedAt ?? 0),
+              lastEventAt: Math.max(item.stateStartedAt, prev?.lastEventAt ?? 0),
               sessionId: item.sessionId ?? prev?.sessionId ?? null,
               taskTitle: item.task?.title ?? null
             })
@@ -805,6 +1224,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         recordDegraded('agents.list', '当前宿主不支持读取活跃 Agent 状态')
       }
 
+      // Await concurrent CLI collection (remote hosts + bot items + structured sessions)
+      await cliTask
+
       initialized = true
       const snapshot = buildSnapshot()
       syncStatusBar(snapshot)
@@ -818,7 +1240,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  // --- Real-time event subscriptions (no polling!) ---
+  // --- Real-time local Host event subscriptions (immediate push, never wait on CLI!) ---
 
   disposables.push(
     orca.events.on('agent.status.changed', (payload) => {
@@ -830,7 +1252,6 @@ export default function activate(orca: OrcaWorkerApi): void {
       const terminalId = payload.terminalId ?? null
       const key = terminalId ? `terminal:${terminalId}` : `pane:${payload.paneKey}`
 
-      // Merge any prior entry that matched the same paneKey or terminalId
       let existing = liveAgents.get(key)
       if (!existing && payload.paneKey) {
         for (const [oldKey, record] of liveAgents.entries()) {
@@ -840,6 +1261,18 @@ export default function activate(orca: OrcaWorkerApi): void {
             break
           }
         }
+      }
+
+      const nextState = mapRawAgentState(payload.state)
+      const prevState = existing?.state ?? null
+
+      // When a new turn begins (idle -> working), reset per-turn tool counters & stale progress
+      if (prevState === 'idle' && nextState === 'working') {
+        clearTurnTelemetry(
+          terminalId ?? existing?.terminalId ?? null,
+          wsId ?? existing?.workspaceId ?? null,
+          existing?.agent ?? null
+        )
       }
 
       const startedAt =
@@ -852,19 +1285,20 @@ export default function activate(orca: OrcaWorkerApi): void {
         paneKey: payload.paneKey,
         title: payload.title ?? existing?.title ?? null,
         agent: existing?.agent ?? null,
-        state: payload.state,
+        state: nextState,
         outcome: payload.mainAgent?.outcome ?? existing?.outcome ?? null,
         startedAt,
         updatedAt: payload.receivedAt,
+        lastEventAt: payload.receivedAt,
         sessionId: payload.sessionId ?? existing?.sessionId ?? null,
         taskTitle: existing?.taskTitle ?? null
       })
 
       if (wsId && workspaces.has(wsId)) {
         const ws = workspaces.get(wsId)!
-        ws.statusState = mapAgentStateToWorkspaceStatus(payload.state)
+        ws.statusState = mapAgentStateToWorkspaceStatus(nextState)
         ws.lastActivityAt = payload.receivedAt
-        ws.unread = payload.state === 'blocked' || payload.state === 'waiting'
+        ws.unread = nextState === 'blocked' || nextState === 'waiting'
         if (terminalId) {
           terminalToWorkspace.set(terminalId, wsId)
           let terms = terminalsByWorkspace.get(wsId)
@@ -897,7 +1331,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         projectId: matchedProject?.id ?? null,
         projectName: matchedProject?.name ?? '未分组项目',
         path: payload.path,
-        branch: payload.branch || null,
+        branch: normalizeBranchName(payload.branch),
         hostId: matchedProject?.hostId ?? 'local',
         focused: id === focusedWorkspaceId,
         terminalCount: 0,
@@ -930,9 +1364,17 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (terms) {
           for (const termId of terms.keys()) {
             terminalToWorkspace.delete(termId)
+            progressByTarget.delete(`terminal:${termId}`)
+            incrementalTasksByTarget.delete(`terminal:${termId}`)
+            toolBreakdownByTarget.delete(`terminal:${termId}`)
+            lastToolEventByTarget.delete(`terminal:${termId}`)
           }
           terminalsByWorkspace.delete(id)
         }
+        progressByTarget.delete(`ws:${id}`)
+        incrementalTasksByTarget.delete(`ws:${id}`)
+        toolBreakdownByTarget.delete(`ws:${id}`)
+        lastToolEventByTarget.delete(`ws:${id}`)
       }
       if (payload.path) pathToWorkspace.delete(payload.path)
 
@@ -963,7 +1405,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         const existing = workspaces.get(nextFocusedId)
         if (existing) {
           if (payload.context.displayName) existing.name = payload.context.displayName
-          if (payload.context.branch) existing.branch = payload.context.branch
+          if (payload.context.branch) existing.branch = normalizeBranchName(payload.context.branch)
           existing.focused = true
           existing.terminalCount = payload.context.terminals.length
         } else {
@@ -974,8 +1416,8 @@ export default function activate(orca: OrcaWorkerApi): void {
             projectId: null,
             projectName: '当前工作区',
             path: '',
-            branch: payload.context.branch || null,
-            hostId: null,
+            branch: normalizeBranchName(payload.context.branch),
+            hostId: 'local',
             focused: true,
             terminalCount: payload.context.terminals.length,
             statusState: null,
@@ -996,7 +1438,41 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   )
 
-  // --- Read-only tool observability hooks (NEVER deny or mutate input) ---
+  // --- Read-only tool observability & progress hooks (NEVER deny or mutate input) ---
+
+  const updateProgressFromHook = (
+    terminalId: string | null,
+    workspaceId: string | null,
+    agent: string,
+    tool: string,
+    input: Parameters<typeof parseProgressFromToolCall>[0]['input'],
+    output: Parameters<typeof parseProgressFromToolCall>[0]['output'],
+    phase: 'before' | 'after',
+    now: number
+  ): void => {
+    const keys = buildTargetKeys(terminalId, workspaceId, agent)
+    if (keys.length === 0) return
+    const primaryKey = keys[0]
+    let incState = incrementalTasksByTarget.get(primaryKey)
+    if (!incState) {
+      incState = createIncrementalTaskState()
+      for (const key of keys) incrementalTasksByTarget.set(key, incState)
+    }
+
+    const parsed = parseProgressFromToolCall({
+      tool,
+      input,
+      output,
+      phase,
+      incrementalState: incState,
+      now
+    })
+    if (parsed) {
+      for (const key of keys) {
+        progressByTarget.set(key, parsed)
+      }
+    }
+  }
 
   disposables.push(
     orca.hooks.on('agent.tool.before', (event) => {
@@ -1004,10 +1480,11 @@ export default function activate(orca: OrcaWorkerApi): void {
         const now = Date.now()
         const resolvedWsId = resolveWorkspaceId(event.workspaceId)
         const ws = resolvedWsId ? workspaces.get(resolvedWsId) : undefined
+        const terminalId = event.terminalId ?? null
         toolSeq += 1
         const id = event.callId
           ? `call:${event.callId}`
-          : `tool:${event.terminalId ?? resolvedWsId ?? 'global'}:${event.tool}:${now}:${toolSeq}`
+          : `tool:${terminalId ?? resolvedWsId ?? 'global'}:${event.tool}:${now}:${toolSeq}`
 
         const entry: ToolActivityItem = {
           id,
@@ -1016,7 +1493,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           workspaceId: resolvedWsId,
           workspaceName: ws?.name ?? null,
           projectName: ws?.projectName ?? null,
-          terminalId: event.terminalId ?? null,
+          terminalId,
           tool: event.tool,
           inputSummary: summarizeToolPayload(event.input),
           outputSummary: null,
@@ -1031,11 +1508,34 @@ export default function activate(orca: OrcaWorkerApi): void {
           toolActivities.length = MAX_TOOL_ACTIVITIES
         }
 
+        // Track per-agent tool breakdown & last event timestamp (for stall detection)
+        const keys = buildTargetKeys(terminalId, resolvedWsId, event.agent)
+        if (keys.length > 0) {
+          const baseBreakdown = toolBreakdownByTarget.get(keys[0]) ?? createEmptyToolBreakdown()
+          const nextBreakdown = recordToolInBreakdown(baseBreakdown, event.tool)
+          for (const key of keys) {
+            toolBreakdownByTarget.set(key, nextBreakdown)
+            lastToolEventByTarget.set(key, now)
+          }
+        }
+
+        // Parse structured progress from plan/step/todo tools
+        updateProgressFromHook(
+          terminalId,
+          resolvedWsId,
+          event.agent,
+          event.tool,
+          event.input,
+          undefined,
+          'before',
+          now
+        )
+
         broadcastSnapshot()
       } catch {
         // Read-only observability must never throw or disrupt agent execution.
       }
-      // Return nothing so Orca passes the tool call through untouched.
+      // Return undefined synchronously so Orca passes the tool call through untouched.
     })
   )
 
@@ -1045,6 +1545,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         const now = Date.now()
         const resolvedWsId = resolveWorkspaceId(event.workspaceId)
         const ws = resolvedWsId ? workspaces.get(resolvedWsId) : undefined
+        const terminalId = event.terminalId ?? null
         const status: ToolActivityItem['status'] = isToolOutputError(event.output)
           ? 'error'
           : 'completed'
@@ -1060,8 +1561,8 @@ export default function activate(orca: OrcaWorkerApi): void {
             (item) =>
               item.status === 'running' &&
               item.tool === event.tool &&
-              ((event.terminalId && item.terminalId === event.terminalId) ||
-                (!event.terminalId &&
+              ((terminalId && item.terminalId === terminalId) ||
+                (!terminalId &&
                   item.workspaceId === resolvedWsId &&
                   item.agent === event.agent))
           )
@@ -1077,13 +1578,13 @@ export default function activate(orca: OrcaWorkerApi): void {
           const entry: ToolActivityItem = {
             id: event.callId
               ? `call:${event.callId}`
-              : `tool:${event.terminalId ?? resolvedWsId ?? 'global'}:${event.tool}:${now}:${toolSeq}`,
+              : `tool:${terminalId ?? resolvedWsId ?? 'global'}:${event.tool}:${now}:${toolSeq}`,
             callId: event.callId ?? null,
             agent: event.agent,
             workspaceId: resolvedWsId,
             workspaceName: ws?.name ?? null,
             projectName: ws?.projectName ?? null,
-            terminalId: event.terminalId ?? null,
+            terminalId,
             tool: event.tool,
             inputSummary: summarizeToolPayload(event.input),
             outputSummary,
@@ -1098,6 +1599,22 @@ export default function activate(orca: OrcaWorkerApi): void {
           }
         }
 
+        for (const key of buildTargetKeys(terminalId, resolvedWsId, event.agent)) {
+          lastToolEventByTarget.set(key, now)
+        }
+
+        // Also parse progress in `after` (crucial for TaskCreate returning assigned taskId)
+        updateProgressFromHook(
+          terminalId,
+          resolvedWsId,
+          event.agent,
+          event.tool,
+          event.input,
+          event.output,
+          'after',
+          now
+        )
+
         broadcastSnapshot()
       } catch {
         // Observe-only hook: never throw.
@@ -1110,7 +1627,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   disposables.push(
     orca.panels.handle('monitor.getSnapshot', async (input) => {
       if (!initialized || input?.forceRefresh) {
-        return refreshAll()
+        return refreshAll({ forceCli: Boolean(input?.forceRefresh) })
+      }
+      // Throttled CLI refresh when panel asks and cache is stale
+      if (cliUpdatedAt === null || Date.now() - cliUpdatedAt >= CLI_REFRESH_INTERVAL_MS) {
+        await refreshCliData(false)
       }
       return buildSnapshot()
     })
@@ -1121,6 +1642,35 @@ export default function activate(orca: OrcaWorkerApi): void {
       let workspaceOpened = false
       let terminalFocused = false
       const errors: string[] = []
+
+      const hostLabel = input.hostName || '远端主机'
+      const wsLabel = input.workspaceName || input.workspaceId || '对应工作区'
+
+      if (input.isRemote) {
+        // Remote workspaces may not be directly openable via local workspace.open
+        if (input.workspaceId && workspaces.has(input.workspaceId) && orca.host.has('workspace.open')) {
+          try {
+            await orca.host.call('workspace.open', { workspaceId: input.workspaceId })
+            workspaceOpened = true
+          } catch {
+            // Fall through to graceful remote location hint
+          }
+        }
+        if (workspaceOpened) {
+          return {
+            ok: true,
+            workspaceOpened: true,
+            terminalFocused: false,
+            message: `已切换到远端主机「${hostLabel}」工作区「${wsLabel}」`
+          }
+        }
+        return {
+          ok: false,
+          workspaceOpened: false,
+          terminalFocused: false,
+          message: `该会话位于远端主机「${hostLabel}」的工作区「${wsLabel}」，请在 Orca 左侧远端环境列表中打开查看`
+        }
+      }
 
       if (input.workspaceId && orca.host.has('workspace.open')) {
         try {
@@ -1149,7 +1699,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           ? terminalFocused
             ? '已跳转到对应工作区与终端'
             : '已切换到对应工作区'
-          : errors.join('；') || '当前条目缺少可跳转的工作区或终端句柄'
+          : errors.join('；') || `当前条目「${wsLabel}」暂无可直接跳转的本机句柄`
       }
     })
   )
@@ -1172,7 +1722,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (res.terminalId && orca.host.has('terminal.focus')) {
           await orca.host.call('terminal.focus', { terminalId: res.terminalId }).catch(() => null)
         }
-        const snapshot = await refreshAll()
+        const snapshot = await refreshAll({ forceCli: false })
         orca.panels.post('monitor.snapshot', snapshot)
         return {
           ok: true,
@@ -1201,7 +1751,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   disposables.push(
     orca.commands.register(OPEN_COMMAND_ID, async () => {
-      const snapshot = await refreshAll()
+      const snapshot = await refreshAll({ forceCli: true })
       orca.panels.post('monitor.snapshot', snapshot)
 
       if (orca.host.has('commands.run')) {
@@ -1209,17 +1759,42 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
 
       const { counts } = snapshot
-      return `全局 Agent 状态：运行中 ${counts.working} · 待处理 ${counts.attention} · 最近完成 ${counts.done} · 自动化 ${counts.automations}`
+      return `全局 Agent 状态：运行中 ${counts.working} · 需你处理 ${counts.needsAttention} · 进行中任务 ${counts.activeBotItems} · 未读/空闲 ${counts.unreadOrIdle} · 自动化 ${counts.automations}`
     })
   )
 
+  // Throttled background CLI refresh (18s) for cross-host + Bot Items updates;
+  // unref'd and cleared in deactivate() so tests & shutdown never hang.
+  if (activeRefreshTimer) {
+    clearInterval(activeRefreshTimer)
+    activeRefreshTimer = null
+  }
+  const timer = setInterval(() => {
+    if (!initialized || refreshPromise || cliRefreshPromise) return
+    void refreshCliData(false)
+      .then(() => {
+        broadcastSnapshot()
+      })
+      .catch(() => {
+        // ignore transient background refresh errors
+      })
+  }, CLI_REFRESH_INTERVAL_MS)
+  if (timer && typeof (timer as { unref?: () => void }).unref === 'function') {
+    ;(timer as { unref: () => void }).unref()
+  }
+  activeRefreshTimer = timer
+
   // Kick off initial aggregation so the status bar reflects real state immediately.
-  void refreshAll().catch((err: unknown) => {
+  void refreshAll({ forceCli: true }).catch((err: unknown) => {
     orca.log(`初始化全局状态快照失败: ${errorMessageOf(err)}`)
   })
 }
 
 export function deactivate(): void {
+  if (activeRefreshTimer) {
+    clearInterval(activeRefreshTimer)
+    activeRefreshTimer = null
+  }
   for (const disposable of activeDisposables) {
     try {
       disposable.dispose()

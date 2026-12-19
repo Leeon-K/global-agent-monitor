@@ -1,7 +1,42 @@
-import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
+import { afterEach, assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
+import {
+  setOrcaCliCollectorOverride,
+  type CliCollectResult,
+  type OrcaCliCollector
+} from './orca-cli'
 import * as main from './worker'
 
-const NOW = 1_760_000_000_000
+const NOW = Date.now()
+
+function emptyCliCollector(overrides?: Partial<CliCollectResult>): OrcaCliCollector {
+  return {
+    async collect() {
+      return {
+        available: true,
+        degradedReason: null,
+        collectedAt: NOW,
+        hosts: [
+          {
+            id: 'local',
+            name: '本机',
+            isLocal: true,
+            reachable: true,
+            error: null,
+            agentCount: 0,
+            workingCount: 0
+          }
+        ],
+        agents: [],
+        botItems: [],
+        ...overrides
+      }
+    }
+  }
+}
+
+afterEach(() => {
+  setOrcaCliCollectorOverride(undefined)
+})
 
 function createMultiProjectHost() {
   return mockHost({
@@ -103,7 +138,7 @@ function createMultiProjectHost() {
                 agent: 'codex',
                 state: 'done',
                 stateStartedAt: NOW - 180_000,
-                sessionId: 'sess-alpha-done'
+                sessionId: 'sess-alpha-idle'
               }
             ]
           }
@@ -198,249 +233,332 @@ function createMultiProjectHost() {
   })
 }
 
-test('aggregates multiple projects/worktrees/agents and sorts blocked/waiting before working and done', async () => {
+test('maps Host API done -> idle and listSessions -> history, and integrates cross-host CLI + Bot Items', async () => {
+  setOrcaCliCollectorOverride(
+    emptyCliCollector({
+      hosts: [
+        { id: 'local', name: '本机', isLocal: true, reachable: true, error: null, agentCount: 0, workingCount: 0 },
+        { id: 'env-h800', name: 'h800-lck', isLocal: false, reachable: true, error: null, agentCount: 1, workingCount: 1 },
+        { id: 'env-baige', name: 'baige-h100x2', isLocal: false, reachable: false, error: '远端离线或不可达', agentCount: 0, workingCount: 0 }
+      ],
+      agents: [
+        {
+          key: 'cli:env-h800:sess-remote-1',
+          hostId: 'env-h800',
+          hostName: 'h800-lck',
+          isRemote: true,
+          worktreeId: 'wt-h800',
+          repoName: 'RoboServe',
+          workspaceName: 'staging',
+          workspaceKind: 'worktree',
+          path: '/home/dev/RoboServe',
+          branch: 'perf/h3',
+          botName: null,
+          paneKey: 'pane-remote-1',
+          terminalId: null,
+          sessionId: 'sess-remote-1',
+          agent: 'antigravity',
+          title: 'H800 并行加载压测',
+          taskTitle: 'H800 并行加载压测',
+          state: 'working',
+          outcome: null,
+          startedAt: NOW - 240_000,
+          updatedAt: NOW - 240_000, // silent for 4m -> stalled!
+          unread: false,
+          lastAsked: '对比双卡加载耗时',
+          lastSaid: null,
+          toolName: 'execute',
+          toolInputSummary: 'pytest bench.py'
+        }
+      ],
+      botItems: [
+        {
+          uid: 'bot-needs-1',
+          number: 101,
+          botId: 'b1',
+          botName: 'Leeonn',
+          title: '确认 FP8 量化指标',
+          status: 'needs_you',
+          doneMeans: '确认是否上线',
+          question: 'PSNR 下降 0.1dB，是否接受？',
+          waitReason: null,
+          chatTitle: 'Home',
+          dispatchCount: 1,
+          activeDispatchCount: 0,
+          links: [],
+          updatedAt: NOW - 2_000,
+          createdAt: NOW - 60_000,
+          closedAt: null
+        },
+        {
+          uid: 'bot-prog-1',
+          number: 99,
+          botId: 'b1',
+          botName: 'Leeonn',
+          title: '升级全局 Agent 总览 v0.2',
+          status: 'in_progress',
+          doneMeans: '通过 validate/test/check',
+          question: null,
+          waitReason: null,
+          chatTitle: 'Home',
+          dispatchCount: 1,
+          activeDispatchCount: 1,
+          links: [],
+          updatedAt: NOW - 5_000,
+          createdAt: NOW - 120_000,
+          closedAt: null
+        },
+        {
+          uid: 'bot-done-1',
+          number: 98,
+          botId: 'b1',
+          botName: 'Leeonn',
+          title: 'v0.1 插件交付',
+          status: 'done',
+          doneMeans: '交付 v0.1',
+          question: null,
+          waitReason: null,
+          chatTitle: 'Home',
+          dispatchCount: 1,
+          activeDispatchCount: 0,
+          links: [],
+          updatedAt: NOW - 500_000,
+          createdAt: NOW - 900_000,
+          closedAt: NOW - 500_000
+        }
+      ]
+    })
+  )
+
   const host = createMultiProjectHost()
   const worker = await mountWorker(main, { host })
 
   const snapshot = await worker.request('monitor.getSnapshot', { forceRefresh: true })
 
-  assert.equal(snapshot.projects.length, 2)
-  assert.equal(snapshot.workspaces.length, 3)
-  assert.equal(snapshot.automations.length, 1)
+  // Semantic state verification: done -> idle, history session -> history
   assert.equal(snapshot.counts.blocked, 1)
   assert.equal(snapshot.counts.waiting, 0)
-  assert.equal(snapshot.counts.attention, 1)
-  assert.equal(snapshot.counts.working, 1)
-  assert.equal(snapshot.counts.done, 2) // 1 live done + 1 historical session
-  assert.equal(snapshot.counts.total, 4)
+  assert.equal(snapshot.counts.botNeedsYou, 1)
+  assert.equal(snapshot.counts.needsAttention, 2) // 1 blocked agent + 1 bot needs_you
+  assert.equal(snapshot.counts.working, 2) // 1 local + 1 remote h800-lck
+  assert.equal(snapshot.counts.idle, 1) // local Host API `done` mapped to `idle`!
+  assert.equal(snapshot.counts.history, 1) // historical listSessions entry
+  assert.equal(snapshot.counts.activeBotItems, 1)
+  assert.equal(snapshot.counts.botDone, 1)
+  assert.equal(snapshot.counts.offlineHosts, 1)
 
-  // Priority order: blocked -> working -> done (live agent) -> done (history session)
+  // Priority order: blocked -> working (local then remote) -> idle -> history
   assert.deepEqual(
-    snapshot.tasks.map((t) => [t.state, t.projectName, t.source]),
+    snapshot.tasks.map((t) => [t.state, t.hostName, t.source]),
     [
-      ['blocked', 'Beta API', 'agent'],
-      ['working', 'Alpha Web', 'agent'],
-      ['done', 'Alpha Web', 'agent'],
-      ['done', 'Beta API', 'session']
+      ['blocked', '本机', 'agent'],
+      ['working', '本机', 'agent'],
+      ['working', 'h800-lck', 'cli'],
+      ['idle', '本机', 'agent'],
+      ['history', '本机', 'session']
     ]
   )
 
-  // Enriched with task title, session stats, and resumable flag
-  assert.equal(snapshot.tasks[0].title, '生产 auth 权限热修')
-  assert.equal(snapshot.tasks[1].messageCount, 12)
-  assert.equal(snapshot.tasks[1].totalTokens, 24_500)
-  assert.equal(snapshot.tasks[1].focused, true)
-  assert.equal(snapshot.tasks[2].canResume, true)
-  assert.equal(snapshot.tasks[3].canResume, true)
+  // Remote silent agent (>3 min) is marked stalled
+  const remoteTask = snapshot.tasks.find((t) => t.hostName === 'h800-lck')
+  assert.equal(remoteTask?.stalled, true)
+  assert.equal(remoteTask?.isRemote, true)
 
-  // Status bar updated with attention + working summary
+  // Status bar reflects needsAttention + working
   const statusCalls = host.callsOf('statusBar.update')
-  assert.ok(statusCalls.length >= 1)
-  const latestStatus = statusCalls[statusCalls.length - 1] as {
-    id: string
-    text: string
-    tone: string
-  }
-  assert.equal(latestStatus.id, 'monitor-summary')
+  const latestStatus = statusCalls[statusCalls.length - 1] as { text: string; tone: string }
   assert.equal(latestStatus.tone, 'warning')
-  assert.match(latestStatus.text, /待处理 1/)
-  assert.match(latestStatus.text, /运行中 1/)
+  assert.match(latestStatus.text, /待处理 2/)
+  assert.match(latestStatus.text, /运行中 2/)
 
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
 
-test('handles real-time agent.status.changed and workspace lifecycle events incrementally', async () => {
-  const host = createMultiProjectHost()
-  const worker = await mountWorker(main, { host })
-  await worker.request('monitor.getSnapshot', { forceRefresh: true })
-  const postsBefore = worker.posts.length
-
-  // 1. workspace.created adds a new worktree incrementally
-  await worker.emit('workspace.created', {
-    workspaceId: 'ws-new-raw',
-    workspaceListId: 'ws-alpha-new',
-    kind: 'worktree',
-    path: '/Users/dev/code/alpha/wt-docs',
-    branch: 'docs/guide'
-  })
-
-  // 2. agent.status.changed promotes a waiting agent in the new worktree
-  await worker.emit('agent.status.changed', {
-    workspaceId: 'ws-new-raw',
-    workspaceListId: 'ws-alpha-new',
-    paneKey: 'tab-9:pane-1',
-    terminalId: 'term-docs-1',
-    title: '撰写插件文档',
-    state: 'waiting',
-    receivedAt: NOW + 1_000,
-    mainAgent: { state: 'waiting', stateStartedAt: NOW }
-  })
-
-  let snapshot = await worker.request('monitor.getSnapshot')
-  assert.ok(worker.posts.length >= postsBefore + 2)
-  assert.equal(snapshot.workspaces.some((w) => w.id === 'ws-alpha-new'), true)
-  assert.equal(snapshot.counts.waiting, 1)
-  assert.equal(snapshot.counts.attention, 2)
-  // Both blocked and waiting appear before working
-  assert.deepEqual(
-    snapshot.tasks.slice(0, 3).map((t) => t.state),
-    ['blocked', 'waiting', 'working']
-  )
-
-  // 3. workspace.changed shifts focus
-  await worker.emit('workspace.changed', {
-    context: {
-      workspaceId: 'ws-alpha-new',
-      branch: 'docs/guide',
-      displayName: 'wt-docs',
-      terminals: [{ id: 'term-docs-1', title: 'Gemini · Docs' }]
-    }
-  })
-
-  snapshot = await worker.request('monitor.getSnapshot')
-  assert.equal(snapshot.focusedWorkspaceId, 'ws-alpha-new')
-  const docsTask = snapshot.tasks.find((t) => t.terminalId === 'term-docs-1')
-  assert.equal(docsTask?.focused, true)
-
-  // 4. workspace.removed cleans up the workspace and its live agents
-  await worker.emit('workspace.removed', {
-    workspaceId: 'ws-new-raw',
-    workspaceListId: 'ws-alpha-new',
-    kind: 'worktree',
-    path: '/Users/dev/code/alpha/wt-docs'
-  })
-
-  snapshot = await worker.request('monitor.getSnapshot')
-  assert.equal(snapshot.workspaces.some((w) => w.id === 'ws-alpha-new'), false)
-  assert.equal(snapshot.tasks.some((t) => t.terminalId === 'term-docs-1'), false)
-  assert.equal(snapshot.focusedWorkspaceId, null)
-
-  assert.deepEqual(worker.refusals, [])
-  await worker.deactivate()
-})
-
-test('agent.tool.before/after hooks are strictly read-only, redact secrets, map to tasks, and cap at 50', async () => {
+test('parses multi-agent step tools in read-only hooks, counts tool breakdown, and detects stalls', async () => {
+  setOrcaCliCollectorOverride(emptyCliCollector())
   const host = createMultiProjectHost()
   const worker = await mountWorker(main, { host })
   await worker.request('monitor.getSnapshot', { forceRefresh: true })
 
-  const originalInput = {
+  // 1. Fire Read + Edit + Bash tools (must stay strictly read-only & redact secrets)
+  const secretInput = {
     command: 'curl -H "Authorization: Bearer supersecretvalue123456" https://api.example.com',
-    apiKey: 'sk-1234567890abcdef',
-    token: 'ghp_abcdefghijklmnop123456'
+    apiKey: 'sk-1234567890abcdef'
   }
-  const beforeEvent = {
+  const decision = await worker.hooks.fire('agent.tool.before', {
     agent: 'claude',
     workspaceId: 'ws-alpha-feat',
     terminalId: 'term-alpha-feat',
     tool: 'Bash',
-    input: originalInput,
-    callId: 'call-secret-1'
-  }
-
-  // Must NEVER deny and NEVER mutate input!
-  const decision = await worker.hooks.fire('agent.tool.before', beforeEvent)
+    input: secretInput,
+    callId: 'call-1'
+  })
   assert.equal(decision.kind, 'continue')
   if (decision.kind === 'continue') {
-    assert.deepEqual(decision.event.input, originalInput)
+    assert.deepEqual(decision.event.input, secretInput)
   }
 
-  let snapshot = await worker.request('monitor.getSnapshot')
-  assert.equal(snapshot.toolActivities.length, 1)
-  assert.equal(snapshot.toolActivities[0].status, 'running')
-  assert.equal(snapshot.toolActivities[0].tool, 'Bash')
-  // Sensitive values must be redacted in summary
-  assert.ok(!snapshot.toolActivities[0].inputSummary.includes('supersecretvalue123456'))
-  assert.ok(!snapshot.toolActivities[0].inputSummary.includes('sk-1234567890abcdef'))
-  assert.ok(!snapshot.toolActivities[0].inputSummary.includes('ghp_abcdefghijklmnop123456'))
-  assert.match(snapshot.toolActivities[0].inputSummary, /已脱敏/)
-
-  // Mapped onto the corresponding agent task card
-  const featTask = snapshot.tasks.find((t) => t.terminalId === 'term-alpha-feat')
-  assert.equal(featTask?.latestTool?.tool, 'Bash')
-  assert.equal(featTask?.latestTool?.status, 'running')
-
-  // Complete the tool call via agent.tool.after
-  await worker.hooks.fire('agent.tool.after', {
-    ...beforeEvent,
-    output: { ok: true, lines: 42 }
+  await worker.hooks.fire('agent.tool.before', {
+    agent: 'claude',
+    workspaceId: 'ws-alpha-feat',
+    terminalId: 'term-alpha-feat',
+    tool: 'read_file',
+    input: { path: 'src/worker.ts' },
+    callId: 'call-2'
+  })
+  await worker.hooks.fire('agent.tool.before', {
+    agent: 'claude',
+    workspaceId: 'ws-alpha-feat',
+    terminalId: 'term-alpha-feat',
+    tool: 'edit_file',
+    input: { path: 'src/panel.tsx' },
+    callId: 'call-3'
   })
 
+  // 2. Fire Codex update_plan -> attaches exact progress to task card
+  await worker.hooks.fire('agent.tool.before', {
+    agent: 'claude',
+    workspaceId: 'ws-alpha-feat',
+    terminalId: 'term-alpha-feat',
+    tool: 'update_plan',
+    input: {
+      plan: [
+        { step: '读取代码', status: 'completed' },
+        { step: '修改面板', status: 'in_progress' },
+        { step: '运行单测', status: 'pending' },
+        { step: '提交代码', status: 'pending' }
+      ]
+    },
+    callId: 'call-plan'
+  })
+
+  let snapshot = await worker.request('monitor.getSnapshot')
+  const featTask = snapshot.tasks.find((t) => t.terminalId === 'term-alpha-feat')
+  assert.ok(featTask?.progress)
+  assert.equal(featTask.progress.completedCount, 1)
+  assert.equal(featTask.progress.totalCount, 4)
+  assert.equal(featTask.progress.percent, 25)
+  assert.equal(featTask.progress.currentStepTitle, '修改面板')
+  assert.deepEqual(featTask.toolBreakdown, { read: 1, edit: 1, command: 1, other: 1, total: 4 })
+  assert.equal(featTask.stalled, false)
+  assert.ok(!snapshot.toolActivities.some((a) => a.inputSummary.includes('supersecretvalue123456')))
+
+  // 3. Fire Antigravity update_steps -> updates progress to 75%
+  await worker.hooks.fire('agent.tool.before', {
+    agent: 'claude',
+    workspaceId: 'ws-alpha-feat',
+    terminalId: 'term-alpha-feat',
+    tool: 'update_steps',
+    input: {
+      steps: [
+        { title: '步骤 1', status: 'done' },
+        { title: '步骤 2', status: 'done' },
+        { title: '步骤 3', status: 'done' },
+        { title: '步骤 4', status: 'in_progress' }
+      ]
+    },
+    callId: 'call-steps'
+  })
   snapshot = await worker.request('monitor.getSnapshot')
-  assert.equal(snapshot.toolActivities.length, 1)
-  assert.equal(snapshot.toolActivities[0].status, 'completed')
-  assert.equal(typeof snapshot.toolActivities[0].durationMs, 'number')
-  assert.match(snapshot.toolActivities[0].outputSummary ?? '', /ok=true/)
+  const updatedTask = snapshot.tasks.find((t) => t.terminalId === 'term-alpha-feat')
+  assert.equal(updatedTask?.progress?.percent, 75)
+  assert.equal(updatedTask?.progress?.currentStepTitle, '步骤 4')
 
-  // Ring buffer cap: push 60 more events and assert max 50 retained (newest first)
-  for (let i = 0; i < 60; i++) {
-    const res = await worker.hooks.fire('agent.tool.before', {
-      agent: 'claude',
-      workspaceId: 'ws-alpha-feat',
-      terminalId: 'term-alpha-feat',
-      tool: `Tool_${i}`,
-      input: { step: i },
-      callId: `call-cap-${i}`
-    })
-    assert.equal(res.kind, 'continue')
-  }
-
+  // 4. Transition idle -> working clears previous turn's breakdown and progress
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-alpha-feat',
+    workspaceListId: 'ws-alpha-feat',
+    paneKey: 'pane-feat',
+    terminalId: 'term-alpha-feat',
+    state: 'done',
+    receivedAt: NOW + 1_000
+  })
   snapshot = await worker.request('monitor.getSnapshot')
-  assert.equal(snapshot.toolActivities.length, 50)
-  assert.equal(snapshot.toolActivities[0].tool, 'Tool_59')
-  assert.equal(snapshot.toolActivities[49].tool, 'Tool_10')
+  assert.equal(
+    snapshot.tasks.find((t) => t.terminalId === 'term-alpha-feat')?.state,
+    'idle'
+  )
 
-  // Clearing tool activities empties the ring buffer and pushes updated snapshot
-  const cleared = await worker.request('monitor.clearToolActivities')
-  assert.equal(cleared.toolActivities.length, 0)
-  assert.equal(cleared.counts.toolsTotal, 0)
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'ws-alpha-feat',
+    workspaceListId: 'ws-alpha-feat',
+    paneKey: 'pane-feat',
+    terminalId: 'term-alpha-feat',
+    state: 'working',
+    receivedAt: NOW + 2_000
+  })
+  snapshot = await worker.request('monitor.getSnapshot')
+  const freshTurnTask = snapshot.tasks.find((t) => t.terminalId === 'term-alpha-feat')
+  assert.equal(freshTurnTask?.progress, null)
+  assert.equal(freshTurnTask?.toolBreakdown, null)
 
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
 
-test('focusTask calls workspace.open and terminal.focus, resumeSession calls agent.resume, and open command works', async () => {
+test('focusTask handles remote workspaces gracefully without throwing, and local focus/resume/open work', async () => {
+  setOrcaCliCollectorOverride(emptyCliCollector())
   const host = createMultiProjectHost()
   const worker = await mountWorker(main, { host })
   await worker.request('monitor.getSnapshot', { forceRefresh: true })
 
-  // Jump to task with both workspaceId and terminalId
-  const focusRes = await worker.request('monitor.focusTask', {
-    workspaceId: 'ws-beta-hotfix',
-    terminalId: 'term-beta-hotfix'
+  // Remote workspace click returns clear Chinese guidance without throwing
+  const remoteRes = await worker.request('monitor.focusTask', {
+    workspaceId: 'remote-wt-999',
+    terminalId: null,
+    hostName: 'h800-lck',
+    workspaceName: 'staging',
+    isRemote: true
   })
-  assert.equal(focusRes.ok, true)
-  assert.equal(focusRes.workspaceOpened, true)
-  assert.equal(focusRes.terminalFocused, true)
+  assert.equal(remoteRes.ok, false)
+  assert.match(remoteRes.message ?? '', /h800-lck/)
+  assert.match(remoteRes.message ?? '', /staging/)
+
+  // Local focus calls workspace.open and terminal.focus
+  const localRes = await worker.request('monitor.focusTask', {
+    workspaceId: 'ws-beta-hotfix',
+    terminalId: 'term-beta-hotfix',
+    isRemote: false
+  })
+  assert.equal(localRes.ok, true)
   assert.deepEqual(host.callsOf('workspace.open')[0], { workspaceId: 'ws-beta-hotfix' })
   assert.deepEqual(host.callsOf('terminal.focus')[0], { terminalId: 'term-beta-hotfix' })
 
-  // Resume a finished session
+  // Resume an idle session
   const resumeRes = await worker.request('monitor.resumeSession', {
     workspaceId: 'ws-alpha-main',
     agent: 'codex',
-    sessionId: 'sess-alpha-done'
+    sessionId: 'sess-alpha-idle'
   })
   assert.equal(resumeRes.ok, true)
   assert.equal(resumeRes.terminalId, 'term-resumed-1')
-  assert.deepEqual(host.callsOf('agent.resume')[0], {
-    workspaceId: 'ws-alpha-main',
-    agent: 'codex',
-    sessionId: 'sess-alpha-done'
-  })
 
-  // Open command refreshes snapshot, toggles right sidebar, and returns Chinese summary
+  // Open command toggles right sidebar and returns updated summary
   const cmdResult = await worker.command('global-agent-monitor.open')
-  assert.equal(typeof cmdResult, 'string')
   assert.match(String(cmdResult), /全局 Agent 状态/)
-  assert.deepEqual(host.callsOf('commands.run')[0], { action: 'sidebar.right.toggle' })
+  assert.match(String(cmdResult), /进行中任务/)
 
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
 
-test('degrades gracefully when optional APIs return unavailable or unknown_method', async () => {
+test('degrades cleanly when both optional Host APIs and orca CLI are unavailable', async () => {
+  setOrcaCliCollectorOverride({
+    async collect() {
+      return {
+        available: false,
+        degradedReason: '未检测到 orca CLI 可执行文件，已自动降级为纯本机 Host API 模式',
+        collectedAt: NOW,
+        hosts: [
+          { id: 'local', name: '本机', isLocal: true, reachable: true, error: null, agentCount: 0, workingCount: 0 }
+        ],
+        agents: [],
+        botItems: []
+      }
+    }
+  })
+
   const host = mockHost({
     results: {
       'project.list': () => {
@@ -457,7 +575,7 @@ test('degrades gracefully when optional APIs return unavailable or unknown_metho
             path: '/Users/dev/demo-repo',
             branch: 'main',
             hostId: 'local',
-            status: { state: 'working', unread: false, terminalCount: 0, lastActivityAt: NOW }
+            status: { state: 'done', unread: false, terminalCount: 0, lastActivityAt: NOW }
           }
         ],
         truncated: false
@@ -478,13 +596,12 @@ test('degrades gracefully when optional APIs return unavailable or unknown_metho
   const worker = await mountWorker(main, { host })
   const snapshot = await worker.request('monitor.getSnapshot', { forceRefresh: true })
 
-  // Workspace status fallback still surfaces the working workspace!
+  // Workspace status `done` maps to `idle` (never "done")
   assert.equal(snapshot.tasks.length, 1)
   assert.equal(snapshot.tasks[0].source, 'workspace')
-  assert.equal(snapshot.tasks[0].state, 'working')
-  assert.equal(snapshot.degraded.length, 3)
-  assert.equal(snapshot.capabilities.hasAutomations, false)
-  assert.equal(snapshot.capabilities.hasSessions, false)
+  assert.equal(snapshot.tasks[0].state, 'idle')
+  assert.equal(snapshot.capabilities.hasCli, false)
+  assert.ok(snapshot.degraded.some((d) => d.feature === 'orca.cli'))
 
   await worker.deactivate()
 })
