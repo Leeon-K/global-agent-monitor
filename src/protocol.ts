@@ -1,4 +1,4 @@
-// Panel <-> worker typed contract for global-agent-monitor v0.3.1.
+// Panel <-> worker typed contract for global-agent-monitor.
 
 /** Raw state emitted by Orca Host API (`agents.list` / `agent.status.changed`). */
 export type RawHostAgentState = 'working' | 'blocked' | 'waiting' | 'done'
@@ -152,6 +152,7 @@ export interface LinkedAgentInfo {
   terminalId: string | null
   terminalHandle: string | null
   sessionId: string | null
+  /** Direct terminal or workspace API available. Does not predict accessibility or chat presence. */
   canFocus: boolean
   latestTool: TaskToolPreview | null
   progress: TaskProgress | null
@@ -285,6 +286,7 @@ export interface AgentTaskItem {
   stalled: boolean
   focused: boolean
   unread: boolean
+  /** Direct terminal or workspace API available. Does not predict accessibility or chat presence. */
   canFocus: boolean
   canResume: boolean
   messageCount: number | null
@@ -317,16 +319,16 @@ export interface AutomationItem {
 export interface MonitorCounts {
   total: number
   working: number
-  /** Agent blocked + waiting + Bot items needs_you */
+  /** Agents needing attention plus Bot items needs_you */
   needsAttention: number
-  /** Agent-only blocked + waiting (kept for clarity) */
+  /** Blocked, waiting, stalled or failed agents */
   agentAttention: number
   blocked: number
   waiting: number
   idle: number
   history: number
   unread: number
-  /** Unread sessions + active idle sessions (for top overview tile) */
+  /** Unread sessions + active idle sessions */
   unreadOrIdle: number
   /** Bot items in_progress + waiting */
   activeBotItems: number
@@ -375,7 +377,7 @@ export interface MonitorSnapshot {
 declare module 'orca' {
   interface PluginRequests {
     'monitor.getSnapshot': {
-      input?: { forceRefresh?: boolean }
+      input: { forceRefresh?: boolean } | undefined
       output: MonitorSnapshot
     }
     'monitor.getTaskDetail': {
@@ -386,6 +388,10 @@ declare module 'orca' {
         forceRefresh?: boolean
       }
       output: TaskDetailPayload
+    }
+    'monitor.copyId': {
+      input: { value: string }
+      output: { ok: boolean; message: string }
     }
     'monitor.focusTask': {
       input: {
@@ -398,12 +404,15 @@ declare module 'orca' {
         workspaceName?: string | null
         isRemote?: boolean
         preferWorkspace?: boolean
+        sourceBot?: string | null
+        reopen?: boolean
       }
       output: {
         ok: boolean
         workspaceOpened: boolean
         terminalFocused: boolean
         switchedViaCli?: boolean
+        canReopen?: boolean
         message?: string
       }
     }

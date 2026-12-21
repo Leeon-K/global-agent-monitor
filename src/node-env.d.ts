@@ -18,7 +18,7 @@ declare module 'node:child_process' {
     args: readonly string[],
     options: ExecFileOptions,
     callback: (error: ExecFileException | null, stdout: string, stderr: string) => void
-  ): { kill?: (signal?: string) => void }
+  ): { stdin?: { on(event: 'error', callback: () => void): void; end(value: string): void }; kill?: (signal?: string) => void }
 }
 
 declare module 'node:fs' {

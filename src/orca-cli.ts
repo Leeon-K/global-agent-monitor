@@ -1,3 +1,4 @@
+import { navigateDesktop, type DesktopTarget, type JumpResult } from './desktop'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import type {
@@ -14,7 +15,9 @@ import {
   compareBotItems,
   mapRawAgentState,
   normalizeBranchName,
+  normalizeSessionId,
   redactText,
+  terminalHandleOf,
   truncateText
 } from './utils'
 
@@ -66,6 +69,8 @@ export interface CliAgentEntry {
   path: string | null
   branch: string | null
   botName: string | null
+  botHome?: boolean
+  conversationName?: string | null
   paneKey: string | null
   terminalId: string | null
   terminalHandle?: string | null
@@ -135,6 +140,9 @@ export interface CliCollectResult {
 export interface OrcaCliCollector {
   collect(): Promise<CliCollectResult>
   showBotItem?(id: string | number, options?: { timeoutMs?: number }): Promise<BotItemShowResult>
+  navigateDesktop?(target: DesktopTarget): Promise<JumpResult>
+  resolveSession?(session: string): Promise<string | null>
+  openBotChat?(bot: string, session: string, reopen: boolean): Promise<'focused' | 'closed' | 'missing' | 'unconfirmed'>
   switchTerminal?(params: {
     terminalHandle: string
     environment?: string | null
@@ -720,7 +728,7 @@ export function parseRepoListResult(
   return repos
 }
 
-function parseWorktreePsResult(
+export function parseWorktreePsResult(
   result: Record<string, unknown>,
   hostInfo: { id: string; name: string; isRemote: boolean },
   now: number
@@ -772,10 +780,7 @@ function parseWorktreePsResult(
       const terminalId =
         asString(agentObj.terminalId) ??
         (address?.startsWith('term_') ? address : null)
-      const terminalHandle =
-        address ??
-        terminalId ??
-        (orcaSessionId ? `orca_session_id:${orcaSessionId}` : null)
+      const terminalHandle = terminalHandleOf(address, terminalId)
 
       const agentType = asString(agentObj.agentType) ?? asString(agentObj.agent)
       const taskTitle = asString(agentObj.taskTitle)
@@ -842,6 +847,8 @@ function parseWorktreePsResult(
         path: wtPath,
         branch,
         botName,
+        conversationName,
+        botHome: wt.botHome === true,
         paneKey,
         terminalId,
         terminalHandle,
@@ -917,7 +924,62 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
     return { raw, parsed }
   }
 
+  const localCommand = async (args: string[]) => {
+    const { raw, parsed } = await runJson(resolveBin(), [...args, '--environment', 'local', '--json'])
+    if (!parsed?.ok || !parsed.result || raw.exitCode !== 0 || raw.timedOut || raw.notFound) {
+      throw new Error(raw.timedOut ? 'timeout' : parsed?.errorCode ?? 'cli_error')
+    }
+    return parsed.result
+  }
+
   return {
+    navigateDesktop: target => navigateDesktop(target, localCommand, async () => {
+      // The monitor is cached. Re-check the issuing host and the exact title/ID pair
+      // before clicking anything, even if the sidebar still shows an offline project.
+      const local = target.hostId === 'local'
+      const { raw, parsed } = await runJson(resolveBin(), [
+        'worktree', 'ps', '--environment', target.hostId, '--limit', String(local ? localLimit : remoteLimit), '--json'
+      ])
+      if (!parsed?.ok || !parsed.result || raw.exitCode !== 0 || raw.timedOut) return false
+      const rows = parseWorktreePsResult(parsed.result, {
+        id: target.hostId, name: target.hostName, isRemote: !local
+      }, Date.now()).filter(row => row.repoName === target.project && row.workspaceName === target.workspace)
+      if (!rows.length || rows.some(row => row.worktreeId !== target.workspaceKey)) return false
+      const chat = target.chat
+      if (!chat) return true
+      const matches = rows.filter(row => row.conversationName === chat.title)
+      return matches.length === 1 && normalizeSessionId(matches[0].sessionId) === chat.session
+    }),
+    async resolveSession(session) {
+      // agents.list can report a provider UUID. Orca 1.4.315 gives its canonical
+      // address only in the typed agent_provider_id response. Fail closed on
+      // format changes. The destination list must still confirm membership.
+      const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
+      if (!uuid.test(session)) return null
+      const { parsed } = await runJson(resolveBin(), ['agent', 'show', session, '--environment', 'local', '--json'])
+      if (parsed?.errorCode !== 'agent_provider_id') return null
+      const message = parsed.errorMessage ?? ''
+      if (!message.startsWith(session + ' ')) return null
+      const address = /Address it as orca_session_id:([a-f0-9-]+)\.$/i.exec(message)?.[1]
+      return address && uuid.test(address) ? address.toLowerCase() : null
+    },
+    async openBotChat(bot, session, reopen) {
+      const args = ['--bot', bot]
+      const result = await localCommand(['bot', 'chats', ...args, '--all'])
+      if (asString(result.bot)?.toLowerCase() !== bot.toLowerCase() || !Array.isArray(result.chats)) return 'missing'
+      const matches = result.chats.filter(row =>
+        normalizeSessionId(asString(asRecord(row)?.id)) === session)
+      if (matches.length !== 1) return 'missing'
+      const chat = asRecord(matches[0])
+      const id = asString(chat?.id)
+      if (!id || !/^[a-zA-Z0-9][\w:.-]*$/.test(id)) return 'missing'
+      if (chat?.closed !== false && !reopen) return 'closed'
+      const opened = await localCommand(['bot', 'chats', 'open', id, ...args, '--focus'])
+      return opened.focused === true && normalizeSessionId(asString(opened.sessionId)) === session &&
+        (opened.chatId == null || opened.chatId === id) &&
+        (opened.bot == null || asString(opened.bot)?.toLowerCase() === bot.toLowerCase())
+        ? 'focused' : 'unconfirmed'
+    },
     async collect(): Promise<CliCollectResult> {
       const collectedAt = Date.now()
       const bin = resolveBin()
@@ -1205,9 +1267,9 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
       terminalHandle: string
       environment?: string | null
     }): Promise<SwitchTerminalResult> {
-      const handle = params.terminalHandle.trim()
+      const handle = terminalHandleOf(params.terminalHandle)
       if (!handle) {
-        return { ok: false, errorCode: 'invalid_argument', errorMessage: '缺少对话或终端句柄' }
+        return { ok: false, errorCode: 'invalid_argument', errorMessage: '没有可切换的终端' }
       }
       const bin = resolveBin()
       const args = ['terminal', 'switch']
@@ -1217,12 +1279,15 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
       args.push('--terminal', handle, '--json')
 
       const res = await runJson(bin, args)
-      if (res.parsed?.ok) {
-        return { ok: true }
+      if (res.parsed?.ok && res.raw.exitCode === 0 && !res.raw.timedOut && !res.raw.notFound) {
+        const focus = asRecord(res.parsed.result?.focus)
+        return focus?.navigated === true && (focus.handle == null || focus.handle === handle)
+          ? { ok: true }
+          : { ok: false, errorCode: 'not_navigated', errorMessage: '窗口未确认切换终端' }
       }
       return {
         ok: false,
-        errorCode: res.parsed?.errorCode,
+        errorCode: res.raw.timedOut ? 'timeout' : res.parsed?.errorCode,
         errorMessage: summarizeCliError(res.raw, res.parsed)
       }
     }

@@ -1,6 +1,7 @@
 import { assert, test } from 'orca/testing'
 import {
   createOrcaCliCollector,
+  parseWorktreePsResult,
   resolveOrcaCliBinary,
   type CliExecutor
 } from './orca-cli'
@@ -423,55 +424,38 @@ test('showBotItem parses item show events, links, reports, question options, and
   assert.equal(res.detail.events[1].summary, '状态变更：待开始 → 进行中')
 })
 
-test('switchTerminal invokes local and remote orca terminal switch and translates stale handle errors', async () => {
-  const seenArgs: string[][] = []
-  const executor: CliExecutor = async (_bin, args) => {
-    seenArgs.push([...args])
-    if (args.includes('term_stale')) {
-      return {
-        exitCode: 1,
-        stderr: '',
-        stdout: JSON.stringify({
-          ok: false,
-          error: { code: 'terminal_handle_stale', message: 'terminal_handle_stale' }
-        })
-      }
+test('terminal switch accepts only real handles and a confirmed focus on the requested terminal', async () => {
+  const calls: string[][] = []
+  const collector = createOrcaCliCollector({
+    bin: '/mock/orca',
+    executor: async (_bin, args) => {
+      calls.push([...args])
+      const handle = args[args.indexOf('--terminal') + 1]
+      const focus = handle === 'term_missing' ? undefined
+        : { navigated: handle !== 'term_no', handle: handle === 'term_other' ? 'term_wrong' : handle }
+      const result = handle === 'term_stale'
+        ? { ok: false, error: { code: 'terminal_handle_stale' } }
+        : { ok: true, result: { focus } }
+      return { exitCode: result.ok && handle !== 'term_exit' ? 0 : 1, stderr: '', stdout: JSON.stringify(result) }
     }
-    return { exitCode: 0, stderr: '', stdout: JSON.stringify({ ok: true, result: { switched: true } }) }
+  })
+  const run = (terminalHandle: string, environment?: string) =>
+    collector.switchTerminal!({ terminalHandle, environment })
+  for (const value of ['orca_session_id:47cce41b-f94a-42da-9e66-2ab68a81691a', 'sess', 'term_', '']) {
+    assert.equal((await run(value)).ok, false)
   }
-
-  const collector = createOrcaCliCollector({ bin: '/mock/orca', executor })
-
-  const localRes = await collector.switchTerminal!({
-    terminalHandle: 'orca_session_id:47cce41b-f94a-42da-9e66-2ab68a81691a'
-  })
-  assert.equal(localRes.ok, true)
-  assert.deepEqual(seenArgs[0], [
-    'terminal',
-    'switch',
-    '--terminal',
-    'orca_session_id:47cce41b-f94a-42da-9e66-2ab68a81691a',
-    '--json'
+  assert.equal(calls.length, 0)
+  assert.equal((await run('term_local')).ok, true)
+  assert.equal((await run('term_remote', 'h800-lck')).ok, true)
+  assert.deepEqual(calls, [
+    ['terminal', 'switch', '--terminal', 'term_local', '--json'],
+    ['terminal', 'switch', '--environment', 'h800-lck', '--terminal', 'term_remote', '--json']
   ])
-
-  const remoteRes = await collector.switchTerminal!({
-    terminalHandle: 'orca_session_id:a589c785-a3c0-42fa-b51b-82e0b3378a96',
-    environment: 'h800-lck'
-  })
-  assert.equal(remoteRes.ok, true)
-  assert.deepEqual(seenArgs[1], [
-    'terminal',
-    'switch',
-    '--environment',
-    'h800-lck',
-    '--terminal',
-    'orca_session_id:a589c785-a3c0-42fa-b51b-82e0b3378a96',
-    '--json'
-  ])
-
-  const staleRes = await collector.switchTerminal!({ terminalHandle: 'term_stale' })
-  assert.equal(staleRes.ok, false)
-  assert.match(staleRes.errorMessage ?? '', /句柄已失效/)
+  assert.equal((await run('term_stale')).errorCode, 'terminal_handle_stale')
+  assert.equal((await run('term_no')).errorCode, 'not_navigated')
+  for (const value of ['term_no', 'term_missing', 'term_other', 'term_exit', 'term_stale']) {
+    assert.equal((await run(value)).ok, false)
+  }
 })
 
 test('v0.3.1: concurrently collects local and remote repo list alongside worktree ps, preserving 0-conversation remote projects and isolating offline hosts', async () => {
@@ -668,4 +652,60 @@ test('v0.3.1: concurrently collects local and remote repo list alongside worktre
   assert.equal(b300Agent.state, 'idle')
   assert.equal(b300Agent.title, '核对 B300 8772 部署与算法文档对齐')
   assert.equal(b300Agent.repoId, '4356ad34-79fc-4152-8428-349e9327007a')
+})
+
+test('native sessions never leak into terminal handles and retain the real tab title', () => {
+  const rows = parseWorktreePsResult({ worktrees: [{
+    worktreeId: 'folder:bot', workspaceKind: 'folder-workspace', botHome: true, bot: 'Leeonn',
+    agents: [{ address: 'orca_session_id:abc', conversationName: 'Tab', taskTitle: 'Other' },
+      { address: 'term_live' }]
+  }] }, { id: 'local', name: '本机', isRemote: false }, NOW)
+  assert.equal(rows[0].conversationName, 'Tab')
+  assert.equal(rows[0].sessionId, 'abc')
+  assert.equal(rows[0].terminalHandle, null)
+  assert.equal(rows[1].terminalHandle, 'term_live')
+})
+
+test('Bot focus uses a verified local chat, explicit reopen and confirmed session only', async () => {
+  const calls: string[] = []
+  let closed = false
+  let focused = true
+  let sessionId = 'abc'
+  const cli = createOrcaCliCollector({ executor: async (_bin, args) => {
+    calls.push(args.join(' '))
+    const result = args[2] === 'open' ? { bot: 'Leeonn', focused, sessionId }
+      : { bot: 'Leeonn', chats: [{ id: 'abc', closed }] }
+    return { exitCode: 0, stdout: JSON.stringify({ ok: true, result }), stderr: '' }
+  } })
+  const open = (reopen = false) => cli.openBotChat!('Leeonn', 'abc', reopen)
+  assert.equal(await open(), 'focused')
+  assert.deepEqual(calls, [
+    'bot chats --bot Leeonn --all --environment local --json',
+    'bot chats open abc --bot Leeonn --focus --environment local --json'
+  ])
+  closed = true
+  assert.equal(await open(), 'closed')
+  assert.equal(await cli.openBotChat!('Leeonn', 'missing', false), 'missing')
+  assert.equal(calls.length, 4)
+  assert.equal(await open(true), 'focused')
+  focused = false
+  assert.equal(await open(true), 'unconfirmed')
+  focused = true
+  sessionId = 'different'
+  assert.equal(await open(true), 'unconfirmed')
+})
+
+test('resolves provider IDs only from the specific local Orca correction', async () => {
+  const provider = 'aaaaaaaa-0000-0000-0000-000000000001'
+  const orca = 'bbbbbbbb-0000-0000-0000-000000000002'
+  let code = 'agent_provider_id'
+  const cli = createOrcaCliCollector({ executor: async (_bin, args) => {
+    assert.deepEqual(args, ['agent', 'show', provider, '--environment', 'local', '--json'])
+    const message = provider + " is the agent's own conversation id, not its Orca session ID. Address it as orca_session_id:" + orca + '.'
+    return { exitCode: 1, stdout: JSON.stringify({ ok: false, error: { code, message } }), stderr: '' }
+  } })
+  assert.equal(await cli.resolveSession!(provider), orca)
+  code = 'not_found'
+  assert.equal(await cli.resolveSession!(provider), null)
+  assert.equal(await cli.resolveSession!('not-a-uuid'), null)
 })

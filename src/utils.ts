@@ -79,16 +79,21 @@ export function normalizeBranchName(raw: string | null | undefined): string | nu
   return cleaned.length > 0 ? cleaned : null
 }
 
+export const hostKey = (value?: string | null) => value?.trim().replace(/^runtime:/, '') || 'local'
+
+export function stripSessionPrefix(raw: string): string {
+  return raw.trim().replace(/^orca_session_id:/i, '')
+}
+
 /**
  * Normalize session IDs across Host API (`agents.list`, `agent.listSessions`) and CLI (`orca worktree ps`):
  * strips prefixes like `orca_session_id:`, `structured-agent-session-`, `session:` and lowercases.
  */
 export function normalizeSessionId(raw: string | null | undefined): string | null {
   if (!raw) return null
-  let cleaned = raw.trim()
+  let cleaned = stripSessionPrefix(raw)
   if (!cleaned) return null
   cleaned = cleaned
-    .replace(/^orca_session_id:/i, '')
     .replace(/^session:/i, '')
     .replace(/^structured-agent-session-/i, '')
     .trim()
@@ -112,6 +117,15 @@ export function extractPaneSessionIds(paneKey: string | null | undefined): strin
     }
   }
   return Array.from(ids)
+}
+
+/** Only runtime-issued terminal handles are valid input for terminal switch. */
+export function terminalHandleOf(...values: (string | null | undefined)[]): string | null {
+  for (const value of values) {
+    const handle = value?.trim()
+    if (handle && /^term_[a-zA-Z0-9_-]+$/.test(handle)) return handle
+  }
+  return null
 }
 
 export function normalizeTerminalId(raw: string | null | undefined): string | null {
@@ -286,6 +300,12 @@ export function shortenPath(rawPath: string | null | undefined): string | null {
   return `…${sep}${parts.slice(-2).join(sep)}`
 }
 
+export function needsAttention(task: AgentTaskItem): boolean {
+  return task.state === 'blocked' || task.state === 'waiting' ||
+    (task.state === 'working' && task.stalled) ||
+    (task.state === 'idle' && task.outcome === 'failure')
+}
+
 export function statePriority(state: AgentState): number {
   switch (state) {
     case 'blocked':
@@ -382,13 +402,13 @@ export function buildStatusBarSummary(counts: MonitorCounts): {
   tone: 'neutral' | 'accent' | 'warning'
   tooltip: string
 } {
-  const tooltip = `运行中 ${counts.working} · 需你处理 ${counts.needsAttention} · 进行中任务 ${counts.activeBotItems} · 未读/空闲 ${counts.unreadOrIdle} · 自动化 ${counts.automations}（点击切换右侧边栏）`
+  const tooltip = `运行中 ${counts.working} · 需关注 ${counts.needsAttention} · 暂不可达 ${counts.offlineHosts} 台`
 
   if (counts.needsAttention > 0) {
     const text =
       counts.working > 0
-        ? `待处理 ${counts.needsAttention} · 运行中 ${counts.working}`
-        : `待处理 ${counts.needsAttention}`
+        ? `需关注 ${counts.needsAttention} · 运行中 ${counts.working}`
+        : `需关注 ${counts.needsAttention}`
     return { text, icon: 'bell', tone: 'warning', tooltip }
   }
 

@@ -1,5 +1,6 @@
 import { afterEach, assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import {
+  parseWorktreePsResult,
   setOrcaCliCollectorOverride,
   type CliCollectResult,
   type OrcaCliCollector
@@ -102,7 +103,7 @@ function createMultiProjectHost() {
             projectId: 'proj-beta',
             path: '/Users/dev/code/beta-wt/hotfix',
             branch: 'fix/auth',
-            hostId: 'local',
+            hostId: 'runtime:local',
             status: {
               state: 'permission',
               unread: true,
@@ -191,7 +192,7 @@ function createMultiProjectHost() {
             agent: 'codex',
             title: '历史性能优化排查',
             workspaceId: 'ws-beta-hotfix',
-            hostId: 'local',
+            hostId: 'runtime:local',
             branch: 'fix/auth',
             createdAt: NOW - 3_600_000,
             updatedAt: NOW - 300_000,
@@ -340,7 +341,7 @@ test('maps Host API done -> idle and listSessions -> history, and integrates cro
   assert.equal(snapshot.counts.blocked, 1)
   assert.equal(snapshot.counts.waiting, 0)
   assert.equal(snapshot.counts.botNeedsYou, 1)
-  assert.equal(snapshot.counts.needsAttention, 2) // 1 blocked agent + 1 bot needs_you
+  assert.equal(snapshot.counts.needsAttention, 3) // blocked, stalled and Bot decision
   assert.equal(snapshot.counts.working, 2) // 1 local + 1 remote h800-lck
   assert.equal(snapshot.counts.idle, 1) // local Host API `done` mapped to `idle`!
   assert.equal(snapshot.counts.history, 1) // historical listSessions entry
@@ -369,7 +370,7 @@ test('maps Host API done -> idle and listSessions -> history, and integrates cro
   const statusCalls = host.callsOf('statusBar.update')
   const latestStatus = statusCalls[statusCalls.length - 1] as { text: string; tone: string }
   assert.equal(latestStatus.tone, 'warning')
-  assert.match(latestStatus.text, /待处理 2/)
+  assert.match(latestStatus.text, /需关注 3/)
   assert.match(latestStatus.text, /运行中 2/)
 
   assert.deepEqual(worker.refusals, [])
@@ -516,15 +517,13 @@ test('focusTask handles remote workspaces gracefully without throwing, and local
   assert.match(remoteRes.message ?? '', /h800-lck/)
   assert.match(remoteRes.message ?? '', /staging/)
 
-  // Local focus calls workspace.open and terminal.focus
+  // Missing terminal switching cannot count as navigation.
   const localRes = await worker.request('monitor.focusTask', {
-    workspaceId: 'ws-beta-hotfix',
-    terminalId: 'term-beta-hotfix',
-    isRemote: false
+    workspaceId: 'ws-beta-hotfix', terminalId: 'term_beta', isRemote: false
   })
-  assert.equal(localRes.ok, true)
-  assert.deepEqual(host.callsOf('workspace.open')[0], { workspaceId: 'ws-beta-hotfix' })
-  assert.deepEqual(host.callsOf('terminal.focus')[0], { terminalId: 'term-beta-hotfix' })
+  assert.equal(localRes.ok, false)
+  assert.equal(host.callsOf('workspace.open').length, 0)
+  assert.equal(host.callsOf('terminal.focus').length, 0)
 
   // Resume an idle session
   const resumeRes = await worker.request('monitor.resumeSession', {
@@ -575,7 +574,7 @@ test('degrades cleanly when both optional Host APIs and orca CLI are unavailable
             projectId: null,
             path: '/Users/dev/demo-repo',
             branch: 'main',
-            hostId: 'local',
+            hostId: 'runtime:local',
             status: { state: 'done', unread: false, terminalCount: 0, lastActivityAt: NOW }
           }
         ],
@@ -600,6 +599,8 @@ test('degrades cleanly when both optional Host APIs and orca CLI are unavailable
   // Workspace status `done` maps to `idle` (never "done")
   assert.equal(snapshot.tasks.length, 1)
   assert.equal(snapshot.tasks[0].source, 'workspace')
+  assert.equal(snapshot.tasks[0].isRemote, false)
+  assert.equal(snapshot.tasks[0].hostId, 'local')
   assert.equal(snapshot.tasks[0].state, 'idle')
   assert.equal(snapshot.capabilities.hasCli, false)
   assert.ok(snapshot.degraded.some((d) => d.feature === 'orca.cli'))
@@ -698,7 +699,7 @@ test('regression #1: deduplicates same local session across Host API, CLI, and l
             projectId: null,
             path: '/Users/leeon/demo',
             branch: 'main',
-            hostId: 'local',
+            hostId: 'runtime:local',
             status: { state: 'working', unread: false, terminalCount: 0, lastActivityAt: NOW - 5_000 }
           }
         ],
@@ -779,6 +780,7 @@ test('regression #1: deduplicates same local session across Host API, CLI, and l
   const prefixedCards = snapshot.tasks.filter((t) => t.title === '前缀 UUID 会话')
   assert.equal(prefixedCards.length, 1)
   assert.equal(prefixedCards[0].unread, true)
+  assert.equal(prefixedCards[0].sessionId, 'orca_session_id:A1B2C3D4-1111-2222-3333-444455556666')
   assert.equal(prefixedCards[0].lastAsked, '检查去重逻辑')
 
   assert.equal(snapshot.tasks.length, 2)
@@ -1191,16 +1193,40 @@ test('v0.3: getTaskDetail caches/refreshes item show, correlates live agent todo
   await worker.deactivate()
 })
 
-test('v0.3: focusTask follows local terminal.focus -> CLI terminal switch -> workspace.open chain, remote switch, and preferWorkspace', async () => {
+test('workspace errors give a short failure, never a false success', async () => {
+  setOrcaCliCollectorOverride(emptyCliCollector())
+  const host = mockHost({ results: {
+    'workspace.open': () => { throw new Error('selector_not_found') }
+  } })
+  const worker = await mountWorker(main, { host })
+  const result = await worker.request('monitor.focusTask', { workspaceId: 'stale', sessionId: 'chat' })
+  assert.equal(result.workspaceOpened, false)
+  assert.equal(result.ok, false)
+  assert.equal(result.message, '未能打开工作区，请刷新后重试')
+  await worker.deactivate()
+})
+
+test('routes chats, source Bot folders, terminal failures and paired hosts independently', async () => {
   const switchCalls: { terminalHandle: string; environment?: string | null }[] = []
   setOrcaCliCollectorOverride({
-    ...emptyCliCollector(),
+    ...emptyCliCollector({
+      hosts: [
+        { id: 'env-h800', name: 'h800-lck', isLocal: false, reachable: true, error: null, agentCount: 1, workingCount: 0 },
+        { id: 'env-2', name: 'h800-2-lck', isLocal: false, reachable: false, error: 'remote_runtime_unavailable', agentCount: 0, workingCount: 0 }
+      ],
+      agents: [{
+        key: 'bot-chat', botHome: true, alternateTitles: [], terminalId: null, sessionId: 'source', paneKey: null, agent: 'codex',
+        hostId: 'local', hostName: '本机', isRemote: false, worktreeId: 'folder:bot',
+        repoName: 'Bots', workspaceName: 'Leeonn', workspaceKind: 'folder', botName: 'Leeonn',
+        path: '/Users/test/.orca/bots/leeonn', branch: null, title: 'source', taskTitle: null,
+        state: 'idle', outcome: null, startedAt: null, updatedAt: NOW, unread: false,
+        lastAsked: null, lastSaid: null, toolName: null, toolInputSummary: null
+      }]
+    }),
     async switchTerminal(params) {
       switchCalls.push(params)
-      if (params.terminalHandle === 'orca_session_id:fail-cli') {
-        return { ok: false, errorCode: 'terminal_handle_stale', errorMessage: '对应对话句柄已失效' }
-      }
-      return { ok: true }
+      return params.terminalHandle === 'term_bad'
+        ? { ok: false, errorCode: 'not_navigated', errorMessage: 'raw_error' } : { ok: true }
     }
   })
 
@@ -1237,71 +1263,45 @@ test('v0.3: focusTask follows local terminal.focus -> CLI terminal switch -> wor
   const worker = await mountWorker(main, { host })
   await worker.request('monitor.getSnapshot', { forceRefresh: true })
 
-  // 1. Local terminal.focus returns focused: false -> falls back to `orca terminal switch`
-  const localFallbackRes = await worker.request('monitor.focusTask', {
-    workspaceId: 'ws-local',
-    terminalId: 'term_123',
-    terminalHandle: 'term_123',
-    isRemote: false
-  })
-  assert.equal(localFallbackRes.ok, true)
-  assert.equal(localFallbackRes.switchedViaCli, true)
-  assert.deepEqual(switchCalls[0], { terminalHandle: 'term_123' })
-
-  // 2. Local Bot chat handle -> CLI switch fails -> falls back to workspace.open
-  const cliFailFallback = await worker.request('monitor.focusTask', {
-    workspaceId: 'ws-local',
-    terminalId: null,
-    terminalHandle: 'orca_session_id:fail-cli',
-    isRemote: false
-  })
-  assert.equal(cliFailFallback.ok, true)
-  assert.equal(cliFailFallback.workspaceOpened, true)
-  assert.equal(cliFailFallback.terminalFocused, false)
-  assert.match(cliFailFallback.message ?? '', /已切换到对应工作区/)
-
-  // 3. Remote conversation switch passes `--environment h800-lck`
-  const remoteSwitchRes = await worker.request('monitor.focusTask', {
-    workspaceId: 'wt-h800',
-    terminalId: null,
-    terminalHandle: 'orca_session_id:a589c785-a3c0-42fa-b51b-82e0b3378a96',
-    hostName: 'h800-lck',
-    workspaceName: 'staging',
-    isRemote: true
-  })
-  assert.equal(remoteSwitchRes.ok, true)
-  assert.equal(remoteSwitchRes.switchedViaCli, true)
-  assert.deepEqual(switchCalls[2], {
-    terminalHandle: 'orca_session_id:a589c785-a3c0-42fa-b51b-82e0b3378a96',
-    environment: 'h800-lck'
-  })
-
-  // 4. Bot task card "打开工作区" (`preferWorkspace: true`) opens local workspace directly without CLI switch
-  const beforeSwitchCount = switchCalls.length
-  const openWsRes = await worker.request('monitor.focusTask', {
-    workspaceId: 'ws-local',
-    workspaceName: 'main',
-    isRemote: false,
-    preferWorkspace: true
-  })
-  assert.equal(openWsRes.ok, true)
-  assert.equal(openWsRes.workspaceOpened, true)
-  assert.equal(switchCalls.length, beforeSwitchCount)
-  assert.match(openWsRes.message ?? '', /已打开工作区「main」/)
-
-  // 5. Remote Bot task card "打开工作区" falls back to remote chat handle switch when available
-  const remoteWsRes = await worker.request('monitor.focusTask', {
-    workspaceId: 'wt-h800-remote',
-    terminalHandle: 'orca_session_id:remote-ws-chat',
-    hostName: 'h800-lck',
-    workspaceName: 'staging',
-    isRemote: true,
-    preferWorkspace: true
-  })
-  assert.equal(remoteWsRes.ok, true)
-  assert.equal(remoteWsRes.switchedViaCli, true)
-  assert.match(remoteWsRes.message ?? '', /h800-lck/)
-
+  const local = { workspaceId: 'ws-local', isRemote: false }
+  const remote = { ...local, hostId: 'env-h800', hostName: 'h800-lck', isRemote: true }
+  const chat = { terminalHandle: 'orca_session_id:source', sessionId: 'source' }
+  const localChat = await worker.request('monitor.focusTask', { ...local, ...chat })
+  assert.equal(localChat.workspaceOpened, true)
+  assert.equal(localChat.terminalFocused, false)
+  assert.match(localChat.message ?? '', /请在左侧点选对话/)
+  const bot = await worker.request('monitor.focusTask', { ...local, ...chat, sourceBot: 'Leeonn' })
+  assert.equal(bot.workspaceOpened, true)
+  assert.deepEqual(host.callsOf('workspace.open'), [{ workspaceId: 'ws-local' }, { workspaceId: 'folder:bot' }])
+  const closed = await worker.request('monitor.focusTask', { sessionId: 'closed', sourceBot: 'Leeonn' })
+  assert.equal(closed.terminalFocused, false)
+  assert.match(closed.message ?? '', /来源对话未在当前列表/)
+  const missing = await worker.request('monitor.focusTask', { ...chat, sessionId: 'closed', sourceBot: 'missing' })
+  assert.equal(missing.ok, false)
+  const remoteChat = await worker.request('monitor.focusTask', { ...remote, ...chat })
+  assert.equal(remoteChat.ok, false)
+  assert.match(remoteChat.message ?? '', /请在 h800-lck 下选择/)
+  const offline = await worker.request('monitor.focusTask', { ...remote, hostId: 'env-2', terminalId: 'term_off' })
+  assert.equal(offline.ok, false)
+  assert.match(offline.message ?? '', /h800-2-lck 离线/)
+  const unknown = await worker.request('monitor.focusTask', { ...remote, hostId: 'unpaired', terminalId: 'term_unknown' })
+  assert.equal(unknown.ok, false)
+  const remoteWs = await worker.request('monitor.focusTask', { ...remote, terminalId: 'term_remote', preferWorkspace: true })
+  assert.equal(remoteWs.ok, false)
+  assert.equal(switchCalls.length, 0)
+  const localTerm = await worker.request('monitor.focusTask', { ...local, terminalId: 'term_local' })
+  const remoteTerm = await worker.request('monitor.focusTask', { ...remote, terminalId: 'term_remote' })
+  assert.equal(localTerm.terminalFocused, true)
+  assert.equal(remoteTerm.terminalFocused, true)
+  assert.deepEqual(switchCalls, [
+    { terminalHandle: 'term_local' }, { terminalHandle: 'term_remote', environment: 'env-h800' }
+  ])
+  const failed = await worker.request('monitor.focusTask', { ...local, terminalId: 'term_bad' })
+  assert.equal(failed.ok, false)
+  assert.match(failed.message ?? '', /未确认切换/)
+  assert.equal(host.callsOf('workspace.open').length, 3)
+  assert.equal(host.callsOf('terminal.focus').length, 0)
+  assert.equal((await worker.request('monitor.copyId', { value: 'bad\nvalue' })).ok, false)
   await worker.deactivate()
 })
 
@@ -1323,7 +1323,7 @@ test('v0.3 regression: deduplicates restarted dual-session working cards with sa
           botName: 'Leeonn',
           paneKey: 'structured-agent-session-old-session-1111:inner-old-1111',
           terminalId: null,
-          terminalHandle: 'orca_session_id:old-session-1111',
+          terminalHandle: null,
           sessionId: 'old-session-1111',
           agent: 'antigravity',
           title: 'Compare Deepseek Harness And Orca',
@@ -1353,7 +1353,7 @@ test('v0.3 regression: deduplicates restarted dual-session working cards with sa
           botName: 'Leeonn',
           paneKey: 'structured-agent-session-distinct-2222:inner-2222',
           terminalId: null,
-          terminalHandle: 'orca_session_id:distinct-2222',
+          terminalHandle: null,
           sessionId: 'distinct-2222',
           agent: 'antigravity',
           title: '另一个并行独立对话',
@@ -1546,7 +1546,7 @@ test('v0.3.1: merges local and remote CLI repos into hostProjects & projects, pr
           botName: null,
           paneKey: 'structured-agent-session-8821ea77',
           terminalId: null,
-          terminalHandle: 'orca_session_id:8821ea77',
+          terminalHandle: null,
           sessionId: '8821ea77',
           agent: 'antigravity',
           title: '核对 B300 8772 部署与算法文档对齐',
@@ -1604,5 +1604,83 @@ test('v0.3.1: merges local and remote CLI repos into hostProjects & projects, pr
   assert.equal(b300Task.projectName, 'roboserve-noca-8700')
   assert.equal(b300Task.state, 'idle')
 
+  await worker.deactivate()
+})
+
+test('real Bot source mapping, local worktree with a Bot owner, remote routing and re-entry', async () => {
+  const local = parseWorktreePsResult({ worktrees: [
+    { workspaceKind: 'folder-workspace', bot: 'Leeonn', botHome: true, worktreeId: 'folder:cli',
+      path: '/Users/dev/code/alpha/', agents: [{ orcaSessionId: 'bot-chat' }] },
+    { bot: 'Workerr', worktreeId: 'ws-beta-hotfix', repo: 'Beta', displayName: 'beta-hotfix',
+      agents: [{ orcaSessionId: 'repo-chat', conversationName: 'Specific' }] }
+  ] }, { id: 'local', name: '本机', isRemote: false }, NOW)
+  const remote = parseWorktreePsResult({ worktrees: [
+    { worktreeId: 'remote-dev', repo: 'h800-develop', displayName: 'develop',
+      agents: [{ orcaSessionId: 'remote-chat', conversationName: 'Specific' }] }
+  ] }, { id: 'env', name: 'h800-lck', isRemote: true }, NOW)
+  const calls: string[] = []
+  const collector = emptyCliCollector({
+    hosts: [{ id: 'env', name: 'h800-lck', isLocal: false, reachable: true, error: null, agentCount: 1, workingCount: 0 }],
+    agents: [...local, ...remote]
+  })
+  setOrcaCliCollectorOverride({
+    ...collector,
+    async resolveSession(session) {
+      return session === 'provider-id' ? 'bot-chat' : null
+    },
+    async openBotChat(bot, session, reopen) {
+      calls.push(bot + '/' + session)
+      if (session === 'gone') return 'missing'
+      return session === 'closed' && !reopen ? 'closed' : 'focused'
+    },
+    async navigateDesktop(target) {
+      calls.push(target.hostId + '/' + target.workspaceKey + '/' + target.chat?.title)
+      if (target.openLocal) await target.openLocal()
+      return { ok: true, workspaceOpened: true, message: '已跳转' }
+    }
+  })
+  const host = createMultiProjectHost()
+  const worker = await mountWorker(main, { host })
+  const snapshot = await worker.request('monitor.getSnapshot', { forceRefresh: true })
+  assert.equal(snapshot.tasks.find(t => t.sessionId === 'sess-history-1')?.canResume, true)
+  const bot = { workspaceId: 'ws-alpha-main', sessionId: 'provider-id', hostId: 'runtime:local' }
+  const first = worker.request('monitor.focusTask', bot)
+  const second = worker.request('monitor.focusTask', bot)
+  assert.equal((await first).ok, true)
+  assert.equal((await second).ok, false)
+  assert.equal(calls.length, 1)
+  const closed = { sourceBot: 'Leeonn', sessionId: 'closed' }
+  assert.equal((await worker.request('monitor.focusTask', closed)).canReopen, true)
+  assert.equal((await worker.request('monitor.focusTask', { ...closed, reopen: true })).ok, true)
+  await worker.request('monitor.focusTask', { ...closed, sessionId: 'gone' })
+  await worker.request('monitor.focusTask', { workspaceId: 'ws-beta-hotfix', sessionId: 'repo-chat' })
+  await worker.request('monitor.focusTask', {
+    workspaceId: 'remote-dev', hostId: 'runtime:env', sessionId: 'remote-chat', isRemote: true
+  })
+  assert.deepEqual(calls, ['Leeonn/bot-chat', 'Leeonn/closed', 'Leeonn/closed', 'Leeonn/gone',
+    'local/ws-beta-hotfix/Specific', 'env/remote-dev/Specific'])
+  assert.deepEqual(host.callsOf('workspace.open'), [{ workspaceId: 'ws-alpha-main' }, { workspaceId: 'ws-beta-hotfix' }])
+  await worker.deactivate()
+})
+
+test('workspace opened:false, permission errors, invalid clipboard values and CLI errors never claim success', async () => {
+  const agents = parseWorktreePsResult({ worktrees: [{ worktreeId: 'wt', agents: [{ orcaSessionId: 'chat' }] }] },
+    { id: 'local', name: '本机', isRemote: false }, NOW)
+  setOrcaCliCollectorOverride({
+    ...emptyCliCollector({ agents }),
+    async navigateDesktop() { throw new Error('accessibility_permission_denied') },
+    async switchTerminal() { return { ok: false, errorCode: 'terminal_handle_stale' } }
+  })
+  const host = mockHost({ results: { 'workspace.open': { opened: false } } })
+  const worker = await mountWorker(main, { host })
+  await worker.request('monitor.getSnapshot', { forceRefresh: true })
+  const res = await worker.request('monitor.focusTask', { workspaceId: 'wt' })
+  assert.equal(res.ok, false)
+  assert.equal(res.workspaceOpened, false)
+  const permission = await worker.request('monitor.focusTask', { workspaceId: 'wt', sessionId: 'chat' })
+  assert.match(permission.message ?? '', /辅助功能/)
+  const terminal = await worker.request('monitor.focusTask', { terminalId: 'term_abc' })
+  assert.match(terminal.message ?? '', /已关闭/)
+  assert.equal((await worker.request('monitor.copyId', { value: null as unknown as string })).ok, false)
   await worker.deactivate()
 })

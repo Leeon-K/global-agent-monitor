@@ -105,7 +105,7 @@ function sampleFullStackSnapshot(): MonitorSnapshot {
         hostName: '本机',
         isRemote: false,
         botName: null,
-        terminalId: 't-alpha',
+        terminalId: 'term_alpha',
         terminalTitle: 'Codex · UI',
         paneKey: 'p2',
         sessionId: 'sess-alpha',
@@ -368,8 +368,8 @@ function sampleFullStackSnapshot(): MonitorSnapshot {
     counts: {
       total: 5,
       working: 2,
-      needsAttention: 2,
-      agentAttention: 1,
+      needsAttention: 3,
+      agentAttention: 2,
       blocked: 1,
       waiting: 0,
       idle: 1,
@@ -470,9 +470,13 @@ test('defaults to 监控中 tab with progress bars, collapsible steps, stall bad
             }
           : { ok: true, workspaceOpened: true, terminalFocused: true, message: '已跳转到对应工作区与终端' }
       },
+      'monitor.copyId': (input) => {
+        assert.equal(input.value, 'sess-history')
+        return { ok: true, message: '已复制会话 ID' }
+      },
       'monitor.resumeSession': (input) => {
         resumeCalls.push(input)
-        return { ok: true, terminalId: 't-new', started: true, message: '已恢复会话并聚焦到新终端' }
+        return { ok: true, terminalId: 't-new', started: true, message: '已在后台终端恢复会话' }
       },
       'monitor.clearToolActivities': () => ({
         ...snapshot,
@@ -490,42 +494,40 @@ test('defaults to 监控中 tab with progress bars, collapsible steps, stall bad
 
   assert.equal(view.valueOf({ label: '状态视图' }), 'monitoring')
 
-  // Top 5 stat tiles + offline host banner
-  assert.ok(view.find({ text: '运行中' }))
-  assert.ok(view.find({ text: '需你处理' }))
-  assert.ok(view.find({ text: '进行中任务' }))
-  assert.ok(view.find({ text: '未读 / 空闲' }))
-  assert.ok(view.find({ text: /离线主机：baige-h100x2/ }))
-
-  // Pinned attention section (both Bot needs_you with question & Agent blocked)
-  assert.ok(view.find({ text: /需你处理（待审批 \/ 等你决策）/ }))
+  assert.ok(view.find({ text: '运行中 2' }))
+  assert.ok(view.find({ text: '需关注 3' }))
+  assert.ok(view.find({ text: '在线 2/3' }))
+  assert.equal(view.find({ text: '未读 / 空闲' }), null)
+  await view.press({ testId: 'monitor:hosts' })
+  assert.ok(view.find({ text: 'baige-h100x2' }))
+  assert.ok(view.find({ text: '暂不可达' }))
+  await view.press({ testId: 'monitor:hosts' })
   assert.ok(view.find({ text: '决策是否启用 FP8 默认分支' }))
   assert.ok(view.find({ text: /PSNR 降 0\.1dB/ }))
   assert.ok(view.find({ text: '等待审批执行 SQL 迁移' }))
 
   // Determinate progress bar + current step + expandable Collapsible checklist
-  const progressBar = view.find({ type: 'Progress', label: '已完成 3/5 步 (60%)' })
+  const progressBar = view.find({ type: 'Progress', label: '3/5 步' })
   assert.ok(progressBar)
   assert.equal(progressBar.props.value, 60)
-  assert.ok(view.find({ text: /当前步骤：编写面板进度条与折叠步骤清单/ }))
+  assert.ok(view.find({ text: /编写面板进度条与折叠步骤清单/ }))
 
   // Expand steps checklist
-  await view.toggle({ testId: 'terminal:t-alpha:steps' })
+  await view.press({ testId: 'terminal:t-alpha:detail' })
   assert.ok(view.find({ text: '✅ 实测 CLI JSON' }))
   assert.ok(view.find({ text: '🔄 编写面板进度条与折叠步骤清单' }))
   assert.ok(view.find({ text: '⏳ 验证并提交' }))
 
-  // Indeterminate progress bar + tool breakdown + stall badge for remote running agent
-  const indeterminateBar = view.find({ type: 'Progress', label: '执行中 · 已调用 7 次工具' })
-  assert.ok(indeterminateBar)
-  assert.equal(indeterminateBar.props.value, undefined)
+  assert.ok(view.find({ text: '静默较久' }))
+  assert.equal(view.find({ text: /本轮工具：读 2 · 改 1 · 命令 4/ }), null)
+  await view.press({ testId: 'cli:env-h800:sess-remote:detail' })
   assert.ok(view.find({ text: /本轮工具：读 2 · 改 1 · 命令 4/ }))
-  assert.ok(view.find({ text: '静默较久，建议查看' }))
-
-  // Unread idle session shows 空闲待命 (never 已完成!) + lastAsked/lastSaid
+  assert.equal(view.find({ text: 'B300 与 B30Z 架构参数对比' }), null)
+  await view.press({ testId: 'monitor:browse' })
   assert.ok(view.find({ text: 'B300 与 B30Z 架构参数对比' }))
   assert.ok(view.find({ text: '空闲待命' }))
-  assert.ok(view.find({ text: /最新回复：已完成参数对比/ }))
+  assert.equal(view.find({ text: /最新回复：已完成参数对比/ }), null)
+  await view.press({ testId: 'monitor:browse' })
 
   // Click remote focus button -> graceful message shown in feedback callout
   await view.press({ testId: 'cli:env-h800:sess-remote:focus' })
@@ -535,6 +537,7 @@ test('defaults to 监控中 tab with progress bars, collapsible steps, stall bad
   await view.select({ label: '状态视图' }, 'tasks')
   assert.ok(view.find({ text: '开发 exp1-fk50 推理引擎' }))
   assert.ok(view.find({ text: '已结项' }))
+  await view.press({ testId: 'monitor:filter' })
   await view.select({ label: '按 Bot 筛选' }, 'Workerr')
   assert.ok(view.find({ text: '开发 exp1-fk50 推理引擎' }))
   assert.equal(view.find({ text: '交付 v0.1 插件' }), null)
@@ -556,7 +559,12 @@ test('defaults to 监控中 tab with progress bars, collapsible steps, stall bad
   // Switch to 历史与自动化 tab & verify tokens + resume + automation
   await view.select({ label: '状态视图' }, 'history')
   assert.ok(view.find({ text: '历史性能优化排查会话' }))
+  assert.equal(view.find({ testId: 'session:sess-history:focus' }), null)
+  assert.equal(view.find({ testId: 'session:sess-history:resume' }), null)
+  await view.press({ testId: 'session:sess-history:detail' })
   assert.ok(view.find({ text: /12\.4k tokens/ }))
+  await view.press({ testId: 'session:sess-history:actions:copy' })
+  assert.ok(view.find({ text: '已复制会话 ID' }))
   assert.ok(view.find({ text: '每日依赖安全扫描' }))
   await view.press({ testId: 'session:sess-history:resume' })
   assert.equal(resumeCalls.length, 1)
@@ -575,12 +583,13 @@ test('renders empty state and CLI degradation notice cleanly, and reacts to push
   })
 
   view = await mount(panel, { host })
-  assert.ok(view.find({ type: 'EmptyState', label: '当前无运行中或待处理任务' }))
+  assert.ok(view.find({ type: 'EmptyState', label: '当前无运行中或需关注任务' }))
+  await view.toggle({ testId: 'monitor:issues' })
   assert.ok(view.find({ text: /纯本机 Host API 模式/ }))
 
   await view.post('monitor.snapshot', sampleFullStackSnapshot())
   assert.ok(view.find({ text: '重构任务总览组件' }))
-  assert.equal(view.find({ type: 'EmptyState', label: '当前无运行中或待处理任务' }), null)
+  assert.equal(view.find({ type: 'EmptyState', label: '当前无运行中或需关注任务' }), null)
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
@@ -616,6 +625,8 @@ test('regression #3: deduplicates identical workspaceName and branch in card sub
   })
 
   view = await mount(panel, { host })
+  assert.equal(view.find({ text: /~\/Desktop/ }), null)
+  await view.press({ testId: 'terminal:t-dedup-branch:detail' })
   assert.ok(view.find({ text: 'global-agent-monitor · main · ~/Desktop/coding/global-agent-monitor' }))
   assert.equal(view.find({ text: /main · main/ }), null)
 
@@ -820,49 +831,29 @@ test('v0.3: renders Bot task card progress bars, opens dedicated task detail pag
             message: `已打开工作区「${input.workspaceName}」`
           }
         }
-        if (input.terminalHandle === 'orca_session_id:47cce41b-f94a-42da-9e66-2ab68a81691a') {
-          return {
-            ok: false,
-            workspaceOpened: false,
-            terminalFocused: false,
-            message: '切换对话失败：对应对话句柄已失效，请刷新后重试'
-          }
-        }
         return {
-          ok: true,
-          workspaceOpened: false,
-          terminalFocused: true,
-          switchedViaCli: true,
-          message: '已跳转到对应对话'
+          ok: true, workspaceOpened: true, terminalFocused: false,
+          message: '已跳转到 Leeonn 的对话'
         }
       }
     }
   })
 
   view = await mount(panel, { host })
-
-  // 1. In 监控中 tab, Bot task card renders determinate Progress bar + source badge + 3 action buttons
+  assert.equal(view.find({ text: '升级全局 Agent 总览至 v0.3' }), null)
+  await view.press({ testId: 'monitor:filter' })
+  await view.type({ label: '搜索任务' }, '升级全局')
   assert.ok(view.find({ text: '升级全局 Agent 总览至 v0.3' }))
-  assert.ok(view.find({ text: 'Agent 实时代办' }))
-  assert.ok(view.find({ text: /当前步骤：构建独立任务详情页 · 3\/5 步/ }))
-
-  // 2. Click "打开工作区" on Bot task card -> triggers preferWorkspace: true and shows success feedback
-  await view.press({ testId: 'mon-active-bot:item-100:workspace' })
-  assert.equal(focusCalls.length, 1)
-  assert.equal(focusCalls[0].preferWorkspace, true)
-  assert.equal(focusCalls[0].workspaceId, 'ws-alpha')
-  assert.ok(view.find({ text: /已打开工作区「alpha-feat」/ }))
-
-  // 3. Click "跳转对话" on Bot task card -> triggers terminalHandle and shows failure feedback clearly (never silent)
-  await view.press({ testId: 'mon-active-bot:item-100:chat' })
-  assert.equal(focusCalls.length, 2)
-  assert.equal(focusCalls[1].terminalHandle, 'orca_session_id:47cce41b-f94a-42da-9e66-2ab68a81691a')
-  assert.ok(view.find({ text: /句柄已失效/ }))
-
-  // 4. Switch to 任务卡 tab and verify cancelled item shows explicit cancelled text without misleading bar
+  await view.press({ testId: 'monitor:filter' })
+  assert.equal(view.find({ text: '升级全局 Agent 总览至 v0.3' }), null)
+  await view.toggle({ testId: 'monitor:followups' })
+  assert.ok(view.find({ text: '升级全局 Agent 总览至 v0.3' }))
+  assert.ok(view.find({ text: '构建独立任务详情页' }))
+  assert.equal(view.find({ testId: 'mon-active-bot:item-100:chat' }), null)
+  assert.equal(view.find({ testId: 'mon-active-bot:item-100:workspace' }), null)
   await view.select({ label: '状态视图' }, 'tasks')
   assert.ok(view.find({ text: '已取消的旧方案' }))
-  assert.ok(view.find({ text: /已取消 · 该任务已停止推进/ }))
+  assert.ok(view.find({ text: '已取消' }))
 
   // 5. Click "查看详情" -> enters dedicated Task Detail Page
   await view.press({ testId: 'tab-bot:item-100:detail' })
@@ -879,10 +870,14 @@ test('v0.3: renders Bot task card progress bars, opens dedicated task detail pag
   assert.ok(view.find({ text: '完整进展时间线' }))
   assert.ok(view.find({ text: /已将跳转对话和打开工作区需求一并纳入 v0\.3\.0/ }))
 
-  // 6. Click "打开工作区" inside Task Detail Page
+  await view.press({ testId: 'detail:jump-chat' })
+  assert.equal(focusCalls[0].terminalHandle, null)
+  assert.equal(focusCalls[0].sourceBot, 'Leeonn')
+  assert.equal(focusCalls[0].sessionId, '47cce41b-f94a-42da-9e66-2ab68a81691a')
+  assert.ok(view.find({ text: /已跳转到 Leeonn 的对话/ }))
   await view.press({ testId: 'detail:open-workspace' })
-  assert.equal(focusCalls.length, 3)
-  assert.equal(focusCalls[2].preferWorkspace, true)
+  assert.equal(focusCalls.length, 2)
+  assert.equal(focusCalls[1].preferWorkspace, true)
 
   // 7. Click "← 返回总览" -> returns cleanly to the previous 'tasks' tab!
   await view.press({ testId: 'detail:back' })
@@ -911,7 +906,7 @@ test('v0.3.1: 监控中 renders host-grouped remote projects (including 0-conver
     isRemote: false,
     botName: 'Workerr',
     terminalId: null,
-    terminalHandle: `orca_session_id:bot-chat-${idx + 1}`,
+    terminalHandle: null,
     terminalTitle: null,
     paneKey: `pane-bot-${idx + 1}`,
     sessionId: `bot-chat-${idx + 1}`,
@@ -1035,7 +1030,7 @@ test('v0.3.1: 监控中 renders host-grouped remote projects (including 0-conver
         isRemote: true,
         botName: null,
         terminalId: null,
-        terminalHandle: 'orca_session_id:8821ea77',
+        terminalHandle: null,
         terminalTitle: null,
         paneKey: 'pane-noca',
         sessionId: '8821ea77',
@@ -1107,20 +1102,16 @@ test('v0.3.1: 监控中 renders host-grouped remote projects (including 0-conver
       'monitor.focusTask': (input) => {
         focusCalls.push(input as unknown as Record<string, unknown>)
         return {
-          ok: true,
-          workspaceOpened: false,
-          terminalFocused: true,
-          switchedViaCli: true,
-          message: `已跳转到远端主机「${input.hostName}」的对话`
+          ok: false, workspaceOpened: false, terminalFocused: false,
+          message: `请在 ${input.hostName} 下选择工作区`
         }
       }
     }
   })
 
   view = await mount(panel, { host })
-
-  // 1. Even with 0 working agents, 监控中 shows 各主机项目与最近对话 with remote idle chats + 0-chat remote projects
-  assert.ok(view.find({ text: '各主机项目与最近对话' }))
+  assert.equal(view.find({ text: 'roboserve-noca-8700' }), null)
+  await view.press({ testId: 'monitor:browse' })
   const b300Collapsible = view.find({ type: 'Collapsible', label: 'b300-lck（远端）' })
   const localCollapsible = view.find({ type: 'Collapsible', label: '本机' })
   assert.ok(b300Collapsible)
@@ -1150,9 +1141,11 @@ test('v0.3.1: 监控中 renders host-grouped remote projects (including 0-conver
 
   assert.ok(view.find({ text: 'roboserve-noca-8700' }))
   assert.ok(view.find({ text: '核对 B300 8772 部署与算法文档对齐' }))
+  assert.equal(view.find({ text: /推理时天然可以不重训/ }), null)
+  await view.press({ testId: 'mon-conv:env-b300:cli:env-b300:sess-noca-idle:detail' })
   assert.ok(view.find({ text: /推理时天然可以不重训直接把 ODE 步数改小到 4 步/ }))
   assert.ok(view.find({ text: 'b300-develop' }))
-  assert.ok(view.find({ text: /~\/b300-develop · 暂无对话/ }))
+  assert.ok(view.find({ text: '暂无对话' }))
 
   // 2. Empty online host is compacted into a single line
   assert.ok(view.find({ text: /在线空主机：baidu-infra-h800-00（0 项目 · 0 对话）/ }))
@@ -1166,11 +1159,13 @@ test('v0.3.1: 监控中 renders host-grouped remote projects (including 0-conver
   assert.ok(view.find({ text: '本机巡检历史对话 #10' }))
 
   // 4. Jump-to-chat button works on remote idle conversation
-  await view.press({ testId: 'mon-conv-focus:env-b300:cli:env-b300:sess-noca-idle' })
+  await view.press({ testId: 'mon-conv:env-b300:cli:env-b300:sess-noca-idle:focus' })
   assert.equal(focusCalls.length, 1)
   assert.equal(focusCalls[0].hostName, 'b300-lck')
-  assert.equal(focusCalls[0].terminalHandle, 'orca_session_id:8821ea77')
-  assert.ok(view.find({ text: /已跳转到远端主机「b300-lck」的对话/ }))
+  assert.equal(focusCalls[0].terminalHandle, null)
+  assert.equal(focusCalls[0].sessionId, '8821ea77')
+  assert.ok(view.find({ text: /请在 b300-lck 下选择工作区/ }))
+  await view.press({ testId: 'monitor:filter' })
 
   // 5. Linked filtering: filter by remote host `b300-lck` -> hides local projects & chats
   await view.select({ label: '按主机筛选' }, 'b300-lck')
@@ -1195,4 +1190,12 @@ test('v0.3.1: 监控中 renders host-grouped remote projects (including 0-conver
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
   assert.deepEqual(view.refusals, [])
+})
+
+test('decision prompts keep routes, paths and commands while hiding handles', async () => {
+  const snapshot = sampleFullStackSnapshot()
+  snapshot.botItems[0].question = '确认 /review /data/ckpt /api/v1/chat term_abc'
+  view = await mount(panel, { host: mockHost({ requests: { 'monitor.getSnapshot': () => snapshot } }) })
+  assert.ok(view.find({ text: '确认 /review /data/ckpt /api/v1/chat' }))
+  assert.ok(view.find({ text: '正常运行中' }))
 })

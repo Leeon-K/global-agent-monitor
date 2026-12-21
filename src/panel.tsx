@@ -7,7 +7,6 @@ import {
   Code,
   Collapsible,
   EmptyState,
-  Grid,
   Heading,
   IconButton,
   Input,
@@ -48,7 +47,7 @@ import type {
   TaskDetailPayload,
   ToolActivityItem
 } from './protocol'
-import { formatDurationMs, formatTokens, joinUniqueMetaParts, shortenPath } from './utils'
+import { formatDurationMs, formatTokens, joinUniqueMetaParts, needsAttention, stripSessionPrefix, terminalHandleOf, truncateText } from './utils'
 
 export type MonitorTab = 'monitoring' | 'tasks' | 'agents' | 'tools' | 'history'
 
@@ -59,6 +58,7 @@ export interface SelectedTaskRef {
 }
 
 type FeedbackState = {
+  id?: string
   tone: Tone
   message: string
 } | null
@@ -102,6 +102,12 @@ const hostFilterAtom = atom<string>('monitor.hostFilter', '__all__')
 const projectFilterAtom = atom<string>('monitor.projectFilter', '__all__')
 const botFilterAtom = atom<string>('monitor.botFilter', '__all__')
 const groupByProjectAtom = atom<boolean>('monitor.groupByProject', true, { persist: 'plugin' })
+const expandedAgentAtom = atom<string | null>('monitor.expandedAgent', null)
+const followupsAtom = atom<boolean | null>('monitor.followups', null)
+const reopenAtom = atom<string | null>('monitor.reopen', null)
+const browsingAtom = atom<boolean>('monitor.browsing', false)
+const hostDetailsAtom = atom<boolean>('monitor.hostDetails', false)
+const filteringAtom = atom<boolean>('monitor.filtering', false)
 const feedbackAtom = atom<FeedbackState>('monitor.feedback', null)
 const busyActionIdAtom = atom<string | null>('monitor.busyActionId', null)
 
@@ -339,7 +345,7 @@ async function loadSnapshot(forceRefresh: boolean, signal?: AbortSignal): Promis
   } catch (err: unknown) {
     if (signal?.aborted) return
     set(loadingAtom, false)
-    set(errorAtom, err instanceof Error ? err.message : '加载全局任务状态失败')
+    set(errorAtom, '未能更新总览，请稍后刷新')
   }
 }
 
@@ -415,6 +421,20 @@ function closeTaskDetail(): void {
   set(feedbackAtom, null)
 }
 
+async function copyId(id: string, value: string): Promise<void> {
+  if (read(busyActionIdAtom)) return
+  set(busyActionIdAtom, id)
+  set(feedbackAtom, null)
+  try {
+    const result = await plugin.request('monitor.copyId', { value })
+    set(feedbackAtom, { id, tone: result.ok ? 'success' : 'warning', message: result.message })
+  } catch {
+    set(feedbackAtom, { id, tone: 'warning', message: '未能复制，请手动选取 ID' })
+  } finally {
+    set(busyActionIdAtom, null)
+  }
+}
+
 async function focusTask(task: {
   id: string
   workspaceId: string | null
@@ -426,38 +446,43 @@ async function focusTask(task: {
   workspaceName?: string | null
   isRemote?: boolean
   preferWorkspace?: boolean
+  sourceBot?: string
+  reopen?: boolean
 }): Promise<void> {
+  if (read(busyActionIdAtom)) return
   set(busyActionIdAtom, task.id)
   set(feedbackAtom, null)
   try {
     const res = await plugin.request('monitor.focusTask', {
       workspaceId: task.workspaceId,
-      terminalId: task.terminalId,
-      terminalHandle: task.terminalHandle ?? null,
-      sessionId: task.sessionId ?? null,
+      terminalId: terminalHandleOf(task.terminalId),
+      terminalHandle: terminalHandleOf(task.terminalId, task.terminalHandle),
+      sessionId: task.sessionId ? stripSessionPrefix(task.sessionId)
+        : task.terminalHandle?.startsWith('orca_session_id:') ? stripSessionPrefix(task.terminalHandle) : null,
+      reopen: task.reopen === true,
       hostId: task.hostId ?? null,
       hostName: task.hostName ?? null,
       workspaceName: task.workspaceName ?? null,
       isRemote: Boolean(task.isRemote),
-      preferWorkspace: Boolean(task.preferWorkspace)
+      preferWorkspace: Boolean(task.preferWorkspace),
+      sourceBot: task.sourceBot ?? null
     })
+    set(reopenAtom, res.canReopen ? task.id : null)
     set(feedbackAtom, {
+      id: task.id,
       tone: res.ok ? 'success' : 'warning',
-      message: res.message ?? (res.ok ? '已跳转到对应对话' : '未能跳转')
+      message: res.message ?? '窗口未确认切换，请重试'
     })
-  } catch (err: unknown) {
-    set(feedbackAtom, {
-      tone: 'danger',
-      message: err instanceof Error ? `跳转失败：${err.message}` : '跳转失败'
-    })
+  } catch {
+    set(feedbackAtom, { id: task.id, tone: 'warning', message: '未能连接到插件，请刷新后重试' })
   } finally {
     set(busyActionIdAtom, null)
   }
 }
 
-async function resumeSession(task: AgentTaskItem): Promise<void> {
-  if (!task.workspaceId || !task.sessionId || !task.agent) return
-  set(busyActionIdAtom, task.id)
+async function resumeSession(task: AgentTaskItem, actionId: string): Promise<void> {
+  if (read(busyActionIdAtom) || !task.workspaceId || !task.sessionId || !task.agent) return
+  set(busyActionIdAtom, actionId)
   set(feedbackAtom, null)
   try {
     const res = await plugin.request('monitor.resumeSession', {
@@ -467,12 +492,14 @@ async function resumeSession(task: AgentTaskItem): Promise<void> {
     })
     set(feedbackAtom, {
       tone: res.ok ? 'success' : 'warning',
+      id: actionId,
       message: res.message ?? (res.ok ? '已恢复会话' : '未能恢复会话')
     })
   } catch (err: unknown) {
     set(feedbackAtom, {
       tone: 'danger',
-      message: err instanceof Error ? `恢复会话失败：${err.message}` : '恢复会话失败'
+      id: actionId,
+      message: '恢复请求失败，请刷新后重试'
     })
   } finally {
     set(busyActionIdAtom, null)
@@ -493,6 +520,9 @@ async function clearToolActivities(): Promise<void> {
 }
 
 export function setup(ctx: PanelContext): void {
+  // Switching workspaces can unmount the panel before the initiating request returns.
+  // The worker independently serializes jumps across panel lifetimes.
+  set(busyActionIdAtom, null)
   ctx.subscriptions.push(
     plugin.on('monitor.snapshot', (next) => {
       if (ctx.signal.aborted) return
@@ -537,435 +567,135 @@ function matchesSearch(haystack: (string | null | undefined)[], query: string): 
   return haystack.some((part) => typeof part === 'string' && part.toLowerCase().includes(needle))
 }
 
-function StatTile(props: {
-  label: string
-  value: number
-  tone?: Tone
-  highlight?: boolean
-}) {
-  return (
-    <Box
-      padding="xs"
-      radius="sm"
-      border={props.highlight ? (props.tone ?? 'warning') : true}
-      background={props.highlight ? (props.tone ?? 'warning') : 'card'}
-      gap="none"
-    >
-      <Text muted size="xs">
-        {props.label}
-      </Text>
-      <Text weight="semibold" size="md" tone={props.tone}>
-        {props.value}
-      </Text>
-    </Box>
-  )
+function shortTitle(raw: string, fallback = ''): string {
+  const text = raw.replace(/(?:orca_session_id:|term_)[\w-]+|\b[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\b/gi, '')
+    .replace(/\s+/g, ' ').trim()
+  return truncateText(text || fallback, 48)
 }
 
 function BotItemCard(props: { item: BotItem; keyPrefix: string; busyId: string | null }) {
-  const { item, keyPrefix, busyId } = props
-  const isNeedsYou = item.status === 'needs_you'
-  const isWaiting = item.status === 'waiting'
+  const { item, keyPrefix } = props
   const progress = resolveBotProgress(item)
-  const chatHandle = resolveBotChatHandle(item)
-  const chatActionId = `bot-chat:${item.uid}`
-  const wsActionId = `bot-ws:${item.uid}`
-  const hasWorkspaceTarget = Boolean(item.workspaceId || item.workspaceIsRemote)
-  const workspaceDisplay = item.workspaceName || item.workspacePath || item.botName
-
-  const metaParts: string[] = []
-  if (item.workspaceName) {
-    metaParts.push(
-      item.workspaceIsRemote && item.workspaceHostName
-        ? `工作区：${item.workspaceHostName}/${item.workspaceName}`
-        : `工作区：${item.workspaceName}`
-    )
-  }
-  if (item.dispatchCount > 0) {
-    metaParts.push(
-      item.activeDispatchCount > 0
-        ? `关联执行 ${item.dispatchCount}（${item.activeDispatchCount} 运行中）`
-        : `关联执行 ${item.dispatchCount}`
-    )
-  }
-  if (item.chatTitle) {
-    metaParts.push(`对话：${item.chatTitle}`)
-  }
-  const metaText = joinUniqueMetaParts(metaParts)
-
+  const next = item.question || item.waitReason || progress.currentStepTitle
   return (
-    <Box
-      key={`${keyPrefix}:${item.uid}`}
-      padding="sm"
-      radius="md"
-      border={isNeedsYou ? 'danger' : isWaiting ? 'warning' : true}
-      background={isNeedsYou ? 'warning' : 'card'}
-      gap="xs"
-    >
-      <Row justify="between" align="center" gap="xs" wrap>
-        <Row gap="xs" align="center" wrap>
+    <Box padding="xs" gap="xs" radius="sm" border={item.status === 'needs_you' ? 'warning' : true}>
+      <Row align="center" justify="between" gap="xs">
+        <Row gap="xs" align="center">
           <Badge tone={botStatusTone(item.status)}>{botStatusLabel(item.status)}</Badge>
-          <Badge tone="neutral">{item.botName}</Badge>
-          {item.number !== null ? <Badge tone="neutral">#{item.number}</Badge> : null}
+          <Text muted size="xs" truncate>{item.botName}</Text>
         </Row>
-        <RelativeTime at={item.updatedAt} format="short" muted />
+        <Button key={`${keyPrefix}:${item.uid}:detail`} size="xs" variant="ghost"
+          onPress={() => openTaskDetail(item)}>详情</Button>
       </Row>
-
-      <Text weight="semibold">{item.title}</Text>
-
-      {/* Progress bar & one-line step/phase summary */}
-      {progress.mode === 'cancelled' ? (
-        <Box padding="xs" radius="sm" background="muted" gap="none">
-          <Text muted size="xs">
-            已取消 · 该任务已停止推进
-          </Text>
-        </Box>
-      ) : (
-        <Stack gap="none">
-          <Progress
-            label={progress.label}
-            value={progress.percent !== null ? progress.percent : undefined}
-          />
-          <Row justify="between" align="center" gap="xs" wrap>
-            <Text
-              size="xs"
-              tone={progress.mode === 'steps' ? 'accent' : undefined}
-              muted={progress.mode !== 'steps'}
-              truncate
-            >
-              {progress.summary}
-            </Text>
-            <Badge tone="neutral">{progress.sourceLabel}</Badge>
-          </Row>
-        </Stack>
-      )}
-
-      {item.question ? (
-        <Box padding="xs" radius="sm" border="warning" background="warning" gap="none">
-          <Text size="xs" weight="semibold" tone="warning">
-            {`未决问题：${item.question}`}
-          </Text>
-        </Box>
+      <Text weight="medium" truncate>{shortTitle(item.title, '未命名任务')}</Text>
+      {next && shortTitle(next) ? <Text size="xs" muted={!item.question}
+        tone={item.question ? 'warning' : 'neutral'} truncate>{shortTitle(next)}</Text> : null}
+      {progress.mode === 'steps' && progress.percent !== null ? (
+        <Progress label={`${progress.completedCount}/${progress.totalCount} 步`} value={progress.percent} />
       ) : null}
-
-      {item.waitReason ? (
-        <Text size="xs" tone="warning">
-          {`等待原因：${item.waitReason}`}
-        </Text>
-      ) : null}
-
-      {item.doneMeans ? (
-        <Text muted size="xs" truncate>
-          {`验收标准：${item.doneMeans}`}
-        </Text>
-      ) : null}
-
-      {metaText ? (
-        <Text muted size="xs" truncate>
-          {metaText}
-        </Text>
-      ) : null}
-
-      <Row gap="xs" align="center" wrap>
-        <Button
-          key={`${keyPrefix}:${item.uid}:detail`}
-          size="xs"
-          variant="outline"
-          tone="accent"
-          icon="next"
-          tooltip="打开该任务的独立详情页，查看完整代办清单、关联执行与进展时间线"
-          onPress={() => openTaskDetail(item)}
-        >
-          查看详情
-        </Button>
-
-        {hasWorkspaceTarget ? (
-          <Button
-            key={`${keyPrefix}:${item.uid}:workspace`}
-            size="xs"
-            variant="outline"
-            icon={item.workspaceIsRemote ? 'cloud' : 'folder'}
-            disabled={busyId === wsActionId}
-            tooltip={
-              item.workspaceIsRemote
-                ? `查看远端主机「${item.workspaceHostName ?? '远端'}」上的工作区「${workspaceDisplay}」`
-                : `打开工作区「${workspaceDisplay}」`
-            }
-            onPress={() =>
-              void focusTask({
-                id: wsActionId,
-                workspaceId: item.workspaceId ?? null,
-                terminalId: null,
-                terminalHandle: item.workspaceTerminalHandle ?? null,
-                hostId: item.workspaceHostId ?? null,
-                hostName: item.workspaceHostName ?? null,
-                workspaceName: workspaceDisplay,
-                isRemote: Boolean(item.workspaceIsRemote),
-                preferWorkspace: true
-              })
-            }
-          >
-            打开工作区
-          </Button>
-        ) : null}
-
-        {chatHandle ? (
-          <Button
-            key={`${keyPrefix}:${item.uid}:chat`}
-            size="xs"
-            variant="ghost"
-            icon="open-external"
-            disabled={busyId === chatActionId}
-            tooltip={`直接跳转到任务所属对话${item.chatTitle ? `「${item.chatTitle}」` : ''}`}
-            onPress={() =>
-              void focusTask({
-                id: chatActionId,
-                workspaceId: null,
-                terminalId: null,
-                terminalHandle: chatHandle,
-                sessionId: item.chatId ?? null,
-                workspaceName: item.chatTitle ?? item.botName,
-                isRemote: false
-              })
-            }
-          >
-            跳转对话
-          </Button>
-        ) : null}
-      </Row>
     </Box>
   )
 }
 
-function AgentTaskCard(props: { task: AgentTaskItem; busyId: string | null }) {
-  const { task, busyId } = props
-  const attention = isAttentionState(task.state)
-  const isBusy = busyId === task.id
-
-  const metaText = joinUniqueMetaParts([
-    task.projectName,
-    task.workspaceName,
-    task.branch,
-    task.pathShort
-  ])
-
-  const tokenText = formatTokens(task.totalTokens)
-  const extraMeta: string[] = []
-  if (task.messageCount !== null && task.messageCount > 0) {
-    extraMeta.push(`${task.messageCount} 条消息`)
-  }
-  if (tokenText) extraMeta.push(tokenText)
-
-  const breakdownText = formatToolBreakdown(task.toolBreakdown)
-  const progress = task.progress
-  const hasChatHandle = Boolean(task.terminalHandle || task.terminalId || task.sessionId)
-
-  const focusButtonLabel = task.isRemote
-    ? hasChatHandle
-      ? `跳转对话 · ${task.hostName}`
-      : `远端 · ${task.hostName}`
-    : hasChatHandle
-      ? '跳转对话'
-      : '打开工作区'
-
-  const focusButtonTooltip = task.isRemote
-    ? hasChatHandle
-      ? `切换到远端主机「${task.hostName}」上的对话「${task.title}」`
-      : `查看远端主机「${task.hostName}」上的 ${task.workspaceName}`
-    : hasChatHandle
-      ? `跳转到「${task.title}」对应对话${task.terminalTitle ? ` (${task.terminalTitle})` : ''}`
-      : `该条目暂无具体对话句柄，将切换到工作区 ${task.workspaceName}`
-
+function SessionId(props: { value: string; actionId: string }) {
   return (
-    <Box
-      key={task.id}
-      padding="sm"
-      radius="md"
-      border={
-        attention
-          ? task.state === 'blocked'
-            ? 'danger'
-            : 'warning'
-          : task.stalled
-            ? 'warning'
-            : task.state === 'working'
-              ? 'accent'
-              : true
-      }
-      background={attention ? 'warning' : 'card'}
-      gap="xs"
-    >
-      <Row justify="between" align="center" gap="xs" wrap>
-        <Row gap="xs" align="center" wrap>
-          <Badge tone={task.isRemote ? 'accent' : 'neutral'}>{task.hostName}</Badge>
-          <Badge tone={agentStateTone(task.state)}>{agentStateLabel(task.state)}</Badge>
-          {task.agent ? <Badge tone="neutral">{task.agent}</Badge> : null}
-          {task.botName && task.botName !== task.workspaceName ? (
-            <Badge tone="neutral">Bot:{task.botName}</Badge>
-          ) : null}
-          {task.unread ? <Badge tone="warning">未读</Badge> : null}
-          {task.focused ? <Badge tone="accent">当前焦点</Badge> : null}
-          {task.stalled ? <Badge tone="warning">静默较久，建议查看</Badge> : null}
-        </Row>
-        <RelativeTime at={task.updatedAt} format="short" muted />
+    <Stack gap="xs">
+      <Row align="center" justify="between">
+        <Text size="xs" muted>会话 ID</Text>
+        <Button key={`${props.actionId}:copy`} icon="copy" size="xs" variant="ghost"
+          disabled={read(busyActionIdAtom) !== null}
+          onPress={() => void copyId(props.actionId, props.value)}>复制 ID</Button>
       </Row>
+      <Code block>{props.value}</Code>
+    </Stack>
+  )
+}
 
-      <Text weight="semibold" truncate>
-        {task.title}
-      </Text>
+function ActionFeedback({ id }: { id: string }) {
+  const feedback = read(feedbackAtom)
+  if (read(busyActionIdAtom) === id) return <Text size="xs" muted>正在处理…</Text>
+  return feedback?.id === id ? <Text size="xs" tone={feedback.tone}>{feedback.message}</Text> : null
+}
 
-      {metaText ? (
-        <Text muted size="xs" truncate>
-          {metaText}
-        </Text>
+function focusLabel(task: Pick<AgentTaskItem, 'sessionId' | 'isRemote' | 'terminalId' | 'terminalHandle' | 'workspaceId'>) {
+  if (terminalHandleOf(task.terminalHandle, task.terminalId)) return '切换终端'
+  if (!task.workspaceId) return '查看位置'
+  return task.sessionId ? '跳转对话' : '打开工作区'
+}
+
+function AgentTaskCard(props: { task: AgentTaskItem; busyId: string | null; rowId?: string }) {
+  const { task, busyId } = props
+  const id = props.rowId ?? task.id
+  const expanded = read(expandedAgentAtom) === id
+  const history = task.state === 'history'
+  const attention = needsAttention(task)
+  const danger = task.state === 'blocked' || task.outcome === 'failure'
+  const detailId = id + ':actions'
+  const botHistory = history && !task.isRemote && task.workspaceKind === 'folder' && task.botName && task.sessionId
+  const progress = task.progress
+  const project = task.projectName === '未分组项目' ? null : task.projectName
+  const context = joinUniqueMetaParts([task.hostName, task.workspaceKind === 'folder' && task.botName
+    ? task.botName : project, task.workspaceName])
+  const status = task.state === 'working' && task.stalled ? '静默较久'
+    : task.state === 'idle' && task.outcome === 'failure' ? '上轮失败' : agentStateLabel(task.state)
+  const step = task.state === 'working' ? progress?.currentStepTitle : null
+  const tokens = formatTokens(task.totalTokens)
+  const breakdown = formatToolBreakdown(task.toolBreakdown)
+  return (
+    <Box padding="xs" gap="xs" radius="sm" border={danger ? 'danger' : attention ? 'warning' : true}>
+      <Row align="center" gap="xs">
+        <Badge tone={danger ? 'danger' : attention ? 'warning' : agentStateTone(task.state)}>{status}</Badge>
+        <Box grow shrink minWidth={0}>
+          <Text muted size="xs" truncate>{shortTitle(context)}</Text>
+        </Box>
+        <IconButton key={`${id}:detail`} icon={expanded ? 'collapse' : 'expand'} size="xs" variant="ghost"
+          label={expanded ? '收起详情' : '查看详情'} onPress={() => {
+            set(expandedAgentAtom, expanded ? null : id)
+            set(feedbackAtom, null)
+          }} />
+      </Row>
+      <Text weight="medium" truncate>{shortTitle(task.title, '未命名会话')}</Text>
+      {step ? <Text size="xs" muted truncate>{shortTitle(step)}</Text> : null}
+      {progress && task.state === 'working' ? (
+        <Progress label={`${progress.completedCount}/${progress.totalCount} 步`} value={progress.percent} />
       ) : null}
-
-      {/* Structured step progress bar (update_plan / TodoWrite / TaskCreate+TaskUpdate / update_steps) */}
-      {progress ? (
+      {!history ? (
+        <Row align="center" justify="between" gap="xs">
+          <RelativeTime at={task.updatedAt} format="short" muted />
+          <Button key={`${id}:focus`} size="xs" variant="ghost" disabled={busyId !== null}
+            onPress={() => void focusTask({ ...task, id })}>{focusLabel(task)}</Button>
+        </Row>
+      ) : null}
+      <ActionFeedback id={id} />
+      {expanded ? (
         <Stack gap="xs">
-          <Progress
-            label={`已完成 ${progress.completedCount}/${progress.totalCount} 步 (${progress.percent}%)`}
-            value={progress.percent}
-          />
-          {progress.currentStepTitle ? (
-            <Text size="xs" weight="medium" tone="accent" truncate>
-              {`当前步骤：${progress.currentStepTitle}`}
-            </Text>
+          <Separator />
+          <Text size="sm">{task.title}</Text>
+          <Text muted size="xs">{joinUniqueMetaParts([task.projectName, task.workspaceName, task.branch, task.pathShort])}</Text>
+          <Text muted size="xs">{joinUniqueMetaParts([task.agent, task.messageCount ? `${task.messageCount} 条消息` : null, tokens])}</Text>
+          {task.lastAsked ? <Text size="xs">{`最近提问：${task.lastAsked}`}</Text> : null}
+          {task.lastSaid ? <Text size="xs">{`最新回复：${task.lastSaid}`}</Text> : null}
+          {breakdown ? <Text muted size="xs">{`本轮工具：${breakdown}`}</Text> : null}
+          {task.latestTool ? <Text size="xs" muted>{task.latestTool.tool} · {task.latestTool.inputSummary}</Text> : null}
+          {progress?.steps.map((step, index) => (
+            <Text key={`${id}:step:${index}`} size="xs">{`${stepStatusIcon(step.status)} ${step.title}`}</Text>
+          ))}
+          {task.sessionId ? <SessionId value={stripSessionPrefix(task.sessionId)} actionId={detailId} /> : null}
+          {botHistory || read(reopenAtom) === id ? (
+            <Button key={id + ':reopen'} size="xs" variant="outline" disabled={busyId !== null}
+              onPress={() => void focusTask({ ...task, id: detailId, reopen: true })}>重新打开对话</Button>
           ) : null}
-          <Collapsible
-            key={`${task.id}:steps`}
-            title={`查看步骤清单 (${progress.completedCount}/${progress.totalCount})`}
-          >
-            <Stack gap="none">
-              {progress.steps.map((step, idx) => (
-                <Text
-                  key={`${task.id}:step:${step.id ?? idx}`}
-                  size="xs"
-                  tone={
-                    step.status === 'in_progress'
-                      ? 'accent'
-                      : step.status === 'failed'
-                        ? 'danger'
-                        : undefined
-                  }
-                  muted={step.status === 'completed' || step.status === 'skipped'}
-                >
-                  {`${stepStatusIcon(step.status)} ${step.title}`}
-                </Text>
-              ))}
-            </Stack>
-          </Collapsible>
-        </Stack>
-      ) : task.state === 'working' ? (
-        /* Indeterminate running progress bar + tool count breakdown */
-        <Stack gap="none">
-          <Progress
-            label={
-              task.toolBreakdown && task.toolBreakdown.total > 0
-                ? `执行中 · 已调用 ${task.toolBreakdown.total} 次工具`
-                : '执行中 · 正在思考与调用'
-            }
-          />
-          {breakdownText ? (
-            <Text muted size="xs">
-              {`本轮工具：${breakdownText}`}
-            </Text>
+          {history && !botHistory ? (
+            <Text size="xs" muted>{task.canResume && !task.isRemote
+              ? '恢复将在本机工作区启动后台终端。' : '请在原主机的会话历史中查看或恢复。'}</Text>
           ) : null}
+          {history && !botHistory && !task.isRemote && task.canResume && task.workspaceId && task.sessionId && task.agent ? (
+            <Button key={`${id}:resume`} size="xs" variant="outline" icon="play"
+              disabled={busyId !== null} onPress={() => void resumeSession(task, detailId)}>恢复会话</Button>
+          ) : null}
+          <ActionFeedback id={detailId} />
         </Stack>
       ) : null}
-
-      {/* Active duration & silence/stall timer */}
-      {task.state === 'working' && task.startedAt !== null ? (
-        <Row gap="sm" wrap>
-          <Text muted size="xs">
-            已运行 <RelativeTime at={task.startedAt} format="duration" muted />
-          </Text>
-          {task.stalled && task.lastEventAt !== null ? (
-            <Text tone="warning" size="xs">
-              已静默 <RelativeTime at={task.lastEventAt} format="duration" tone="warning" />
-            </Text>
-          ) : null}
-        </Row>
-      ) : null}
-
-      {task.state === 'idle' ? (
-        <Text muted size="xs">
-          回合结束 · 空闲待命，等待下一轮指令
-        </Text>
-      ) : null}
-
-      {extraMeta.length > 0 ? (
-        <Text muted size="xs">
-          {extraMeta.join(' · ')}
-        </Text>
-      ) : null}
-
-      {task.latestTool ? (
-        <Box padding="xs" radius="sm" background="muted" gap="xs">
-          <Row gap="xs" align="center" justify="between" wrap>
-            <Row gap="xs" align="center" wrap>
-              <Badge tone={toolStatusTone(task.latestTool.status)}>
-                {task.latestTool.status === 'running' ? '正在调用' : '最近工具'}
-              </Badge>
-              <Code>{task.latestTool.tool}</Code>
-            </Row>
-            {task.latestTool.durationMs !== null ? (
-              <Text muted size="xs">
-                {formatDurationMs(task.latestTool.durationMs)}
-              </Text>
-            ) : (
-              <RelativeTime at={task.latestTool.startedAt} format="duration" muted />
-            )}
-          </Row>
-          <Text muted size="xs" truncate>
-            {task.latestTool.inputSummary}
-          </Text>
-        </Box>
-      ) : null}
-
-      {task.lastAsked || task.lastSaid ? (
-        <Box padding="xs" radius="sm" background="muted" gap="none">
-          {task.lastAsked ? (
-            <Text muted size="xs" truncate>
-              {`最近提问：${task.lastAsked}`}
-            </Text>
-          ) : null}
-          {task.lastSaid ? (
-            <Text size="xs" truncate>
-              {`最新回复：${task.lastSaid}`}
-            </Text>
-          ) : null}
-        </Box>
-      ) : null}
-
-      <Row gap="xs" align="center" wrap>
-        <Button
-          key={`${task.id}:focus`}
-          size="xs"
-          variant={attention ? 'solid' : 'outline'}
-          tone={attention ? 'warning' : hasChatHandle ? 'accent' : 'neutral'}
-          icon={task.isRemote ? 'cloud' : task.terminalId ? 'terminal' : 'open-external'}
-          disabled={!task.canFocus || isBusy}
-          tooltip={focusButtonTooltip}
-          onPress={() => void focusTask(task)}
-        >
-          {focusButtonLabel}
-        </Button>
-
-        {task.canResume && task.workspaceId && task.sessionId && task.agent ? (
-          <Button
-            key={`${task.id}:resume`}
-            size="xs"
-            variant="outline"
-            tone="accent"
-            icon="play"
-            disabled={isBusy}
-            tooltip={`在 ${task.workspaceName} 恢复该 ${task.agent} 会话`}
-            onPress={() => void resumeSession(task)}
-          >
-            恢复会话
-          </Button>
-        ) : null}
-      </Row>
     </Box>
   )
 }
@@ -1044,7 +774,6 @@ function DispatchLinkCard(props: { link: BotItemLinkSummary; index: number }) {
 
 function LinkedAgentRow(props: { agent: LinkedAgentInfo; busyId: string | null }) {
   const { agent, busyId } = props
-  const hasHandle = Boolean(agent.terminalHandle || agent.terminalId || agent.sessionId)
   const actionId = `detail-agent:${agent.id}`
 
   return (
@@ -1093,8 +822,8 @@ function LinkedAgentRow(props: { agent: LinkedAgentInfo; busyId: string | null }
           size="xs"
           variant="outline"
           tone="accent"
-          icon={agent.isRemote ? 'cloud' : agent.terminalId ? 'terminal' : 'open-external'}
-          disabled={!agent.canFocus || busyId === actionId}
+          icon={agent.isRemote ? 'cloud' : terminalHandleOf(agent.terminalHandle, agent.terminalId) ? 'terminal' : 'open-external'}
+          disabled={busyId !== null}
           onPress={() =>
             void focusTask({
               id: actionId,
@@ -1109,15 +838,11 @@ function LinkedAgentRow(props: { agent: LinkedAgentInfo; busyId: string | null }
             })
           }
         >
-          {agent.isRemote
-            ? hasHandle
-              ? `跳转对话 · ${agent.hostName}`
-              : `远端 · ${agent.hostName}`
-            : hasHandle
-              ? '跳转对话'
-              : '打开工作区'}
+          {focusLabel(agent)}
         </Button>
       </Row>
+      <ActionFeedback id={actionId} />
+      {agent.sessionId ? <SessionId actionId={actionId} value={agent.sessionId} /> : null}
     </Box>
   )
 }
@@ -1195,10 +920,11 @@ function TaskDetailView(props: {
 
   const progress = resolveBotProgress(item)
   const chatHandle = resolveBotChatHandle(item)
+  const chatId = stripSessionPrefix(item.chatId || chatHandle || '')
   const chatActionId = `detail-chat:${item.uid}`
   const wsActionId = `detail-ws:${item.uid}`
   const hasWorkspaceTarget = Boolean(item.workspaceId || item.workspaceIsRemote)
-  const workspaceDisplay = item.workspaceName || item.workspacePath || item.botName
+  const workspaceDisplay = item.workspaceName || item.botName
 
   const dispatchLinks = item.links.filter((l) => l.kind === 'dispatch' || l.kind === 'worker')
   const otherLinks = item.links.filter((l) => l.kind !== 'dispatch' && l.kind !== 'worker')
@@ -1239,7 +965,7 @@ function TaskDetailView(props: {
         </Text>
       </Row>
 
-      {feedback ? (
+      {feedback && !feedback.id ? (
         <Callout tone={feedback.tone} icon="info">
           <Row justify="between" align="center" gap="xs">
             <Text size="xs">{feedback.message}</Text>
@@ -1282,7 +1008,7 @@ function TaskDetailView(props: {
                 size="xs"
                 variant="outline"
                 icon={item.workspaceIsRemote ? 'cloud' : 'folder'}
-                disabled={busyId === wsActionId}
+                disabled={busyId !== null}
                 tooltip={
                   item.workspaceIsRemote
                     ? `查看远端主机「${item.workspaceHostName ?? '远端'}」上的工作区「${workspaceDisplay}」`
@@ -1312,25 +1038,22 @@ function TaskDetailView(props: {
                 variant="outline"
                 tone="accent"
                 icon="open-external"
-                disabled={busyId === chatActionId}
-                tooltip={`跳转到来源对话${item.chatTitle ? `「${item.chatTitle}」` : ''}`}
-                onPress={() =>
-                  void focusTask({
-                    id: chatActionId,
-                    workspaceId: null,
-                    terminalId: null,
-                    terminalHandle: chatHandle,
-                    sessionId: item.chatId ?? null,
-                    workspaceName: item.chatTitle ?? item.botName,
-                    isRemote: false
-                  })
-                }
+                disabled={busyId !== null}
+                tooltip="打开来源 Bot 的对话"
+                onPress={() => void focusTask({
+                  id: chatActionId, workspaceId: null, terminalId: null,
+                  sourceBot: item.botName, sessionId: chatId, reopen: read(reopenAtom) === chatActionId,
+                  workspaceName: item.botName, isRemote: false
+                })}
               >
-                跳转对话
+                {read(reopenAtom) === chatActionId ? '重新打开对话' : '跳转对话'}
               </Button>
             ) : null}
           </Row>
         </Row>
+        <ActionFeedback id={wsActionId} />
+        <ActionFeedback id={chatActionId} />
+        {chatHandle ? <SessionId actionId={chatActionId} value={chatId} /> : null}
 
         {progress.mode === 'cancelled' ? (
           <Callout tone="neutral" icon="info" title="任务已取消">
@@ -1934,66 +1657,7 @@ function HostConversationRow(props: {
   busyId: string | null
 }) {
   const { hostId, task, busyId } = props
-  const isBusy = busyId === task.id
-  const hasChatHandle = Boolean(task.terminalHandle || task.terminalId || task.sessionId)
-  const wtMeta = joinUniqueMetaParts([task.workspaceName, task.branch])
-  const summaryLine = task.lastSaid
-    ? `最新回复：${task.lastSaid}`
-    : task.lastAsked
-      ? `最近提问：${task.lastAsked}`
-      : null
-  const jumpLabel = task.isRemote || hasChatHandle ? '跳转对话' : '打开工作区'
-
-  return (
-    <Stack key={`mon-conv:${hostId}:${task.id}`} gap="xs">
-      <Row justify="between" align="center" gap="xs" wrap>
-        <Row gap="xs" align="center" wrap>
-          <Badge tone={agentStateTone(task.state)}>{agentStateLabel(task.state)}</Badge>
-          {task.unread ? <Badge tone="warning">未读</Badge> : null}
-          {task.agent ? <Badge tone="neutral">{task.agent}</Badge> : null}
-          {task.botName && task.botName !== task.workspaceName ? (
-            <Badge tone="neutral">Bot:{task.botName}</Badge>
-          ) : null}
-        </Row>
-        <RelativeTime at={task.updatedAt} format="short" muted />
-      </Row>
-
-      <Text size="sm" weight="semibold" truncate>
-        {task.title}
-      </Text>
-
-      {wtMeta ? (
-        <Text muted size="xs" truncate>
-          {`Worktree：${wtMeta}`}
-        </Text>
-      ) : null}
-
-      {summaryLine ? (
-        <Text muted size="xs" truncate>
-          {summaryLine}
-        </Text>
-      ) : null}
-
-      <Row gap="xs" align="center" wrap>
-        <Button
-          key={`mon-conv-focus:${hostId}:${task.id}`}
-          size="xs"
-          variant="outline"
-          tone={isAttentionState(task.state) ? 'warning' : hasChatHandle ? 'accent' : 'neutral'}
-          icon={task.isRemote ? 'cloud' : task.terminalId ? 'terminal' : 'open-external'}
-          disabled={!task.canFocus || isBusy}
-          tooltip={
-            task.isRemote
-              ? `跳转到远端主机「${task.hostName}」的对话「${task.title}」`
-              : `跳转到「${task.title}」对应对话`
-          }
-          onPress={() => void focusTask(task)}
-        >
-          {jumpLabel}
-        </Button>
-      </Row>
-    </Stack>
-  )
+  return <AgentTaskCard task={task} busyId={busyId} rowId={`mon-conv:${hostId}:${task.id}`} />
 }
 
 function HostProjectsSection(props: {
@@ -2007,18 +1671,8 @@ function HostProjectsSection(props: {
     return null
   }
 
-  const totalProjects = activeHostGroups.reduce((sum, g) => sum + g.projects.length, 0)
-  const totalConversations = activeHostGroups.reduce((sum, g) => sum + g.conversationCount, 0)
-
   return (
     <Stack gap="xs">
-      <Row justify="between" align="center" gap="xs" wrap>
-        <Text weight="semibold" size="sm">
-          各主机项目与最近对话
-        </Text>
-        <Badge tone="neutral">{`${totalProjects} 项目 · ${totalConversations} 对话`}</Badge>
-      </Row>
-
       {activeHostGroups.map((group) => {
         const statsParts = [
           `${group.projects.length} 项目`,
@@ -2037,7 +1691,6 @@ function HostProjectsSection(props: {
           >
             <Stack gap="xs">
               {group.projects.map((proj) => {
-                const displayPath = proj.path ? (shortenPath(proj.path) ?? proj.path) : null
                 const shouldCollapse = proj.tasks.length > PROJECT_CONVERSATION_COLLAPSE_THRESHOLD
                 const visibleTasks = shouldCollapse
                   ? proj.tasks.slice(0, PROJECT_CONVERSATION_INITIAL_VISIBLE)
@@ -2063,16 +1716,6 @@ function HostProjectsSection(props: {
                         {proj.tasks.length > 0 ? `${proj.tasks.length} 对话` : '暂无对话'}
                       </Badge>
                     </Row>
-
-                    {displayPath ? (
-                      <Text muted size="xs" truncate>
-                        {proj.tasks.length > 0 ? displayPath : `${displayPath} · 暂无对话`}
-                      </Text>
-                    ) : proj.tasks.length === 0 ? (
-                      <Text muted size="xs">
-                        已纳入监控 · 暂无对话
-                      </Text>
-                    ) : null}
 
                     {visibleTasks.length > 0 ? (
                       <Stack gap="xs">
@@ -2166,6 +1809,7 @@ function MonitoringDashboard(props: {
   })
 
   const hasNeedsYou = attentionAgents.length > 0 || needsYouItems.length > 0
+  const browsing = read(browsingAtom) || hasFilter
   const hasAnyContent =
     hasNeedsYou ||
     workingAgents.length > 0 ||
@@ -2173,6 +1817,8 @@ function MonitoringDashboard(props: {
     activeHostGroups.length > 0
 
   if (!hasAnyContent) {
+    const offline = hosts.find((host) => !host.reachable && host.name === hostFilter)
+    if (offline) return <EmptyState icon="cloud" title={`${offline.name} 暂时无法连接`} description="连接恢复后请刷新。" />
     if (hostFilter !== '__all__' && !query && projectFilter === '__all__' && emptyOnlineHosts.length > 0) {
       return (
         <EmptyState
@@ -2185,11 +1831,11 @@ function MonitoringDashboard(props: {
     return (
       <EmptyState
         icon="activity"
-        title={hasFilter ? '没有匹配的监控条目' : '当前无运行中或待处理任务'}
+        title={hasFilter ? '没有匹配的监控条目' : '当前无运行中或需关注任务'}
         description={
           hasFilter
             ? '请尝试清空搜索词或调整主机/项目筛选条件。'
-            : '所有主机目前均处于空闲状态；可切换至「任务卡」查看待办，或「全机 Agent」查看空闲会话。'
+            : '可在「任务」查看待办，或在「会话」查看空闲对话。'
         }
       />
     )
@@ -2197,11 +1843,14 @@ function MonitoringDashboard(props: {
 
   return (
     <Stack gap="sm">
+      {!hasNeedsYou && !workingAgents.length && !activeBotItems.length && !hasFilter ? (
+        <Text muted size="sm">当前没有运行中或需关注的任务</Text>
+      ) : null}
       {hasNeedsYou ? (
         <Stack gap="xs">
           <Row justify="between" align="center">
             <Text weight="semibold" size="sm" tone="warning">
-              需你处理（待审批 / 等你决策）
+              需关注
             </Text>
             <Badge tone="danger">{attentionAgents.length + needsYouItems.length}</Badge>
           </Row>
@@ -2223,7 +1872,7 @@ function MonitoringDashboard(props: {
         <Stack gap="xs">
           <Row justify="between" align="center">
             <Text weight="semibold" size="sm" tone="accent">
-              正在运行（实时进度）
+              正常运行中
             </Text>
             <Badge tone="accent">{workingAgents.length}</Badge>
           </Row>
@@ -2234,30 +1883,32 @@ function MonitoringDashboard(props: {
       ) : null}
 
       {activeBotItems.length > 0 ? (
-        <Stack gap="xs">
-          <Row justify="between" align="center">
-            <Text weight="semibold" size="sm">
-              进行中的 Bot 任务卡
-            </Text>
-            <Badge tone="accent">{activeBotItems.length}</Badge>
-          </Row>
-          {activeBotItems.map((item) => (
-            <BotItemCard
-              key={`mon-active-bot:${item.uid}`}
-              keyPrefix="mon-active-bot"
-              item={item}
-              busyId={busyId}
-            />
-          ))}
-        </Stack>
+        <Collapsible key="monitor:followups" title={`跟进中的任务 · ${activeBotItems.length}`}
+          open={hasFilter || (read(followupsAtom) ?? (!hasNeedsYou && workingAgents.length === 0))}
+          onChange={open => set(followupsAtom, open)}>
+          <Stack gap="xs">
+            {activeBotItems.map((item) => (
+              <BotItemCard key={`mon-active-bot:${item.uid}`} keyPrefix="mon-active-bot"
+                item={item} busyId={busyId} />
+            ))}
+          </Stack>
+        </Collapsible>
       ) : null}
 
-      <HostProjectsSection
-        activeHostGroups={activeHostGroups}
-        emptyOnlineHosts={emptyOnlineHosts}
-        busyId={busyId}
-        showEmptyOnlineHostsLine={!query && projectFilter === '__all__'}
-      />
+      {activeHostGroups.length > 0 || emptyOnlineHosts.length > 0 ? (
+        <Stack gap="xs">
+          {!hasFilter ? (
+            <Button key="monitor:browse" icon={browsing ? 'collapse' : 'expand'}
+              variant="ghost" size="sm" onPress={() => set(browsingAtom, !browsing)}>
+              {browsing ? '收起项目与对话' : allRecentAgents.length ? `全部项目与对话 · ${allRecentAgents.length}` : '全部项目与对话'}
+            </Button>
+          ) : null}
+          {browsing ? (
+            <HostProjectsSection activeHostGroups={activeHostGroups} emptyOnlineHosts={emptyOnlineHosts}
+              busyId={busyId} showEmptyOnlineHostsLine={!query && projectFilter === '__all__'} />
+          ) : null}
+        </Stack>
+      ) : null}
     </Stack>
   )
 }
@@ -2314,7 +1965,7 @@ function ToolActivityList(props: {
         <Stack gap="xs">
           {filtered.map((item) => {
             const contextText = joinUniqueMetaParts([item.projectName, item.workspaceName])
-            const canJump = Boolean(item.terminalId || item.workspaceId)
+            const canJump = Boolean(terminalHandleOf(item.terminalId) || item.workspaceId)
 
             return (
               <Box
@@ -2363,8 +2014,8 @@ function ToolActivityList(props: {
                       key={`${item.id}:jump`}
                       size="xs"
                       variant="ghost"
-                      icon={item.terminalId ? 'terminal' : 'open-external'}
-                      disabled={props.busyId === item.id}
+                      icon={terminalHandleOf(item.terminalId) ? 'terminal' : 'open-external'}
+                      disabled={props.busyId !== null}
                       onPress={() =>
                         void focusTask({
                           id: item.id,
@@ -2374,10 +2025,11 @@ function ToolActivityList(props: {
                         })
                       }
                     >
-                      定位会话
+                      {terminalHandleOf(item.terminalId) ? '切换终端' : '打开工作区'}
                     </Button>
                   </Row>
                 ) : null}
+                <ActionFeedback id={item.id} />
               </Box>
             )
           })}
@@ -2561,6 +2213,8 @@ export default function GlobalAgentMonitorPanel() {
   const hosts = snapshot?.hosts ?? []
   const allHostProjects = resolveSnapshotHostProjects(snapshot)
   const offlineHosts = hosts.filter((h) => !h.reachable)
+  const filtering = read(filteringAtom)
+  const attention = counts.needsAttention
 
   // Build host filter options
   const hostNames = new Set<string>()
@@ -2669,7 +2323,9 @@ export default function GlobalAgentMonitorPanel() {
   const filterBotItems = (predicate: (item: BotItem) => boolean): BotItem[] => {
     return (snapshot?.botItems ?? []).filter((item) => {
       if (!predicate(item)) return false
-      if (effectiveBotFilter !== '__all__' && item.botName !== effectiveBotFilter) {
+      if (activeTab === 'monitoring' && effectiveHostFilter !== '__all__' &&
+          (item.workspaceHostName || (item.workspaceIsRemote ? '远端主机' : '本机')) !== effectiveHostFilter) return false
+      if (activeTab === 'tasks' && effectiveBotFilter !== '__all__' && item.botName !== effectiveBotFilter) {
         return false
       }
       return matchesSearch(
@@ -2689,8 +2345,8 @@ export default function GlobalAgentMonitorPanel() {
     })
   }
 
-  const attentionAgents = filterTasks((t) => isAttentionState(t.state))
-  const workingAgents = filterTasks((t) => t.state === 'working')
+  const attentionAgents = filterTasks(needsAttention)
+  const workingAgents = filterTasks((t) => t.state === 'working' && !needsAttention(t))
   const activeHostAgents = filterTasks((t) => t.state !== 'history')
   const historyAgents = filterTasks((t) => t.state === 'history')
 
@@ -2706,82 +2362,46 @@ export default function GlobalAgentMonitorPanel() {
 
   return (
     <Stack gap="sm">
-      {/* Header */}
-      <Row justify="between" align="center" gap="xs">
-        <Stack gap="none">
-          <Heading level={2}>全局 Agent 总览</Heading>
-          {snapshot ? (
-            <Text muted size="xs">
-              更新于 <RelativeTime at={snapshot.updatedAt} format="short" muted />
-              {hosts.length > 1 ? ` · 已监控 ${hosts.length} 台主机` : ''}
-            </Text>
-          ) : null}
-        </Stack>
-        <Button
-          key="monitor:refresh"
-          size="xs"
-          variant="outline"
-          icon="refresh"
-          disabled={loading}
-          onPress={() => void loadSnapshot(true)}
-        >
-          刷新
-        </Button>
-      </Row>
-
-      {/* Top 5 Overview Stat Tiles */}
-      <Grid minItemWidth="xs" gap="xs">
-        <StatTile
-          label="运行中"
-          value={counts.working}
-          tone={counts.working > 0 ? 'accent' : 'neutral'}
-        />
-        <StatTile
-          label="需你处理"
-          value={counts.needsAttention}
-          tone={counts.needsAttention > 0 ? 'warning' : 'neutral'}
-          highlight={counts.needsAttention > 0}
-        />
-        <StatTile
-          label="进行中任务"
-          value={counts.activeBotItems}
-          tone={counts.activeBotItems > 0 ? 'accent' : 'neutral'}
-        />
-        <StatTile label="未读 / 空闲" value={counts.unreadOrIdle} />
-        <StatTile label="自动化" value={counts.automations} />
-      </Grid>
-
-      {/* Offline hosts lightweight notice */}
-      {offlineHosts.length > 0 ? (
-        <Box padding="xs" radius="sm" border background="muted" gap="none">
-          <Text muted size="xs">
-            {`离线主机：${offlineHosts.map((h) => h.name).join('、')}（已自动隔离跳过，不影响其他主机）`}
-          </Text>
-        </Box>
-      ) : null}
-
-      {/* High-priority attention callout */}
-      {counts.needsAttention > 0 && activeTab !== 'monitoring' ? (
-        <Callout
-          tone="warning"
-          icon="warning"
-          title={`有 ${counts.needsAttention} 项等待你处理`}
-        >
-          <Row justify="between" align="center" gap="xs" wrap>
-            <Text size="xs">
-              待审批 {counts.blocked} · 等你回复 {counts.waiting} · Bot 等你决策 {counts.botNeedsYou}
-            </Text>
-            <Button
-              key="callout:view-monitoring"
-              size="xs"
-              variant="outline"
-              tone="warning"
-              onPress={() => set(activeTabAtom, 'monitoring')}
-            >
-              回到监控中
+      <Row align="center" justify="between" gap="xs" wrap>
+        <Row align="center" gap="xs">
+          <Badge tone={counts.working ? 'accent' : 'neutral'}>{`运行中 ${counts.working}`}</Badge>
+          <Badge tone={attention ? 'warning' : 'neutral'}>{`需关注 ${attention}`}</Badge>
+          <Box border={offlineHosts.length ? 'warning' : false} radius="sm">
+            <Button key="monitor:hosts" size="xs" variant="ghost" icon="cloud"
+              tone={offlineHosts.length ? 'warning' : 'neutral'} tooltip="查看各主机连接状态"
+              onPress={() => set(hostDetailsAtom, !read(hostDetailsAtom))}>
+              {hosts.length ? `在线 ${hosts.length - offlineHosts.length}/${hosts.length}` : '主机待确认'}
             </Button>
-          </Row>
-        </Callout>
+          </Box>
+        </Row>
+        <Row align="center" gap="none">
+          <IconButton key="monitor:filter" size="xs" icon="filter" label={hasFilter ? '清除并收起筛选' : '搜索与筛选'}
+            tone={hasFilter ? 'accent' : 'neutral'} variant="ghost"
+            onPress={() => {
+              if (filtering || hasFilter) {
+                set(searchQueryAtom, '')
+                set(hostFilterAtom, '__all__')
+                set(projectFilterAtom, '__all__')
+                set(botFilterAtom, '__all__')
+              }
+              set(filteringAtom, !(filtering || hasFilter))
+            }} />
+          <IconButton key="monitor:refresh" size="xs" icon="refresh" label="刷新全局状态"
+            variant="ghost" disabled={loading} onPress={() => void loadSnapshot(true)} />
+        </Row>
+      </Row>
+      {read(hostDetailsAtom) ? (
+        <Stack gap="xs">
+          {hosts.map((h) => (
+            <Row key={`host-status:${h.id}`} align="center" justify="between">
+              <Text size="xs" truncate>{h.name}</Text>
+              <Text size="xs" tone={h.reachable ? 'success' : 'warning'}>
+                {h.reachable ? '在线' : '暂不可达'}
+              </Text>
+            </Row>
+          ))}
+          {snapshot ? <Text muted size="xs">更新于 <RelativeTime at={snapshot.updatedAt} format="short" /></Text> : null}
+        </Stack>
       ) : null}
 
       {/* Error / Action Feedback / Degradation notices */}
@@ -2791,7 +2411,7 @@ export default function GlobalAgentMonitorPanel() {
         </Callout>
       ) : null}
 
-      {feedback ? (
+      {feedback && !feedback.id ? (
         <Callout tone={feedback.tone} icon="info">
           <Row justify="between" align="center" gap="xs">
             <Text size="xs">{feedback.message}</Text>
@@ -2807,72 +2427,72 @@ export default function GlobalAgentMonitorPanel() {
       ) : null}
 
       {snapshot && snapshot.degraded.length > 0 ? (
-        <Callout tone="neutral" icon="info" title="部分可选能力已降级">
-          <Stack gap="none">
-            {snapshot.degraded.map((notice) => (
-              <Text key={notice.feature} size="xs" muted>
-                • {notice.reason}
-              </Text>
-            ))}
+        <Collapsible key="monitor:issues" title="部分数据暂不可用">
+          <Stack gap="xs">
+            {snapshot.degraded.map((notice) => <Text key={notice.feature} size="xs" muted>{notice.reason}</Text>)}
           </Stack>
-        </Callout>
+        </Collapsible>
       ) : null}
 
-      {/* Search + Host / Project / Bot Filters */}
-      <Stack gap="xs">
-        <Input
-          label="搜索任务"
-          labelHidden
-          type="search"
-          placeholder="搜索主机、项目、工作区、任务卡、步骤或工具..."
-          value={read(searchQueryAtom)}
-          onChange={(val) => set(searchQueryAtom, val)}
-        />
-        <Row justify="between" align="center" gap="xs" wrap>
-          {(activeTab === 'monitoring' || activeTab === 'agents') && hostOptions.length > 2 ? (
-            <Select
-              label="按主机筛选"
-              labelHidden
-              value={effectiveHostFilter}
-              options={hostOptions}
-              onChange={(val) => set(hostFilterAtom, val)}
-            />
-          ) : null}
-          {activeTab === 'tasks' && botOptions.length > 2 ? (
-            <Select
-              label="按 Bot 筛选"
-              labelHidden
-              value={effectiveBotFilter}
-              options={botOptions}
-              onChange={(val) => set(botFilterAtom, val)}
-            />
-          ) : null}
-          {activeTab !== 'tasks' &&
-          (projectOptions.length > 2 ||
-            (effectiveHostFilter !== '__all__' && projectOptions.length > 1)) ? (
-            <Select
-              label="按项目筛选"
-              labelHidden
-              value={effectiveProjectFilter}
-              options={projectOptions}
-              onChange={(val) => set(projectFilterAtom, val)}
-            />
-          ) : null}
-          {activeTab === 'agents' ? (
-            <Switch
-              label="按项目分组"
-              checked={groupByProject}
-              onChange={(checked) => set(groupByProjectAtom, checked)}
-            />
-          ) : null}
-        </Row>
-      </Stack>
-
+      {filtering || hasFilter ? (
+        <Stack gap="xs">
+          <Input
+            label="搜索任务"
+            labelHidden
+            type="search"
+            placeholder="搜索项目、任务或对话"
+            value={read(searchQueryAtom)}
+            onChange={(val) => set(searchQueryAtom, val)}
+          />
+          <Row justify="between" align="center" gap="xs" wrap>
+            {(activeTab === 'monitoring' || activeTab === 'agents') && hostOptions.length > 2 ? (
+              <Select
+                label="按主机筛选"
+                labelHidden
+                value={effectiveHostFilter}
+                options={hostOptions}
+                onChange={(val) => set(hostFilterAtom, val)}
+              />
+            ) : null}
+            {activeTab === 'tasks' && botOptions.length > 2 ? (
+              <Select
+                label="按 Bot 筛选"
+                labelHidden
+                value={effectiveBotFilter}
+                options={botOptions}
+                onChange={(val) => set(botFilterAtom, val)}
+              />
+            ) : null}
+            {activeTab !== 'tasks' &&
+            (projectOptions.length > 2 ||
+              (effectiveHostFilter !== '__all__' && projectOptions.length > 1)) ? (
+              <Select
+                label="按项目筛选"
+                labelHidden
+                value={effectiveProjectFilter}
+                options={projectOptions}
+                onChange={(val) => set(projectFilterAtom, val)}
+              />
+            ) : null}
+            {activeTab === 'agents' ? (
+              <Switch
+                label="按项目分组"
+                checked={groupByProject}
+                onChange={(checked) => set(groupByProjectAtom, checked)}
+              />
+            ) : null}
+          </Row>
+        </Stack>
+      ) : null}
       {/* Main 5-Tab Navigation */}
       <Tabs
         label="状态视图"
         value={activeTab}
-        onChange={(value) => set(activeTabAtom, value as MonitorTab)}
+        onChange={(value) => {
+          set(activeTabAtom, value as MonitorTab)
+          set(feedbackAtom, null)
+          set(expandedAgentAtom, null)
+        }}
       >
         <Tab value="monitoring" label="监控中">
           {activeTab === 'monitoring' ? (
@@ -2893,7 +2513,7 @@ export default function GlobalAgentMonitorPanel() {
           ) : null}
         </Tab>
 
-        <Tab value="tasks" label="任务卡">
+        <Tab value="tasks" label="任务">
           {activeTab === 'tasks' ? (
             allBotItems.length === 0 ? (
               <EmptyState
@@ -2920,7 +2540,7 @@ export default function GlobalAgentMonitorPanel() {
           ) : null}
         </Tab>
 
-        <Tab value="agents" label="全机 Agent">
+        <Tab value="agents" label="会话">
           {activeTab === 'agents'
             ? renderAgentCollection(
                 activeHostAgents,
@@ -2929,12 +2549,12 @@ export default function GlobalAgentMonitorPanel() {
                 hasFilter ? '没有匹配的 Agent 会话' : '暂无活跃或空闲 Agent',
                 hasFilter
                   ? '请尝试调整主机、项目筛选或搜索词。'
-                  : '在本机或已配对远端主机启动 Agent 后，这里会统一展示全部会话状态与对话跳转。'
+                  : '在本机或配对主机启动 Agent 后，可在这里查看会话与位置。'
               )
             : null}
         </Tab>
 
-        <Tab value="tools" label="工具动态">
+        <Tab value="tools" label="工具">
           {activeTab === 'tools' ? (
             <ToolActivityList
               items={snapshot?.toolActivities ?? []}
@@ -2945,7 +2565,7 @@ export default function GlobalAgentMonitorPanel() {
           ) : null}
         </Tab>
 
-        <Tab value="history" label="历史与自动化">
+        <Tab value="history" label="历史">
           {activeTab === 'history' ? (
             <Stack gap="sm">
               <Stack gap="xs">

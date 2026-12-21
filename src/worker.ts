@@ -1,4 +1,6 @@
-import type { Disposable, HostCallError, OrcaWorkerApi } from 'orca/worker'
+import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import {
   getActiveOrcaCliCollector,
   type BotItemShowDetail,
@@ -41,10 +43,12 @@ import {
   compareBotItems,
   compareTasks,
   extractPaneSessionIds,
+  hostKey,
   isResumableAgent,
   isToolOutputError,
   mapRawAgentState,
   MAX_TOOL_ACTIVITIES,
+  needsAttention as agentNeedsAttention,
   normalizeBranchName,
   normalizePathForMatch,
   normalizeSessionId,
@@ -54,6 +58,7 @@ import {
   STALL_THRESHOLD_MS,
   summarizeToolPayload,
   titlesMatch,
+  terminalHandleOf,
   truncateText
 } from './utils'
 
@@ -189,14 +194,6 @@ function buildTargetKeys(
   return keys
 }
 
-function formatSessionHandle(sessionId: string | null | undefined): string | null {
-  if (!sessionId) return null
-  const trimmed = sessionId.trim()
-  if (!trimmed) return null
-  if (trimmed.startsWith('orca_session_id:') || trimmed.startsWith('term_')) return trimmed
-  return `orca_session_id:${trimmed}`
-}
-
 function isGenericSessionTitle(title: string | null | undefined): boolean {
   const norm = normalizeTitleForMatch(title)
   if (!norm) return true
@@ -245,7 +242,7 @@ function deduplicateWorkingTasks(
   }
 
   const sameWorkspace = (a: AgentTaskItem, b: AgentTaskItem): boolean => {
-    if (a.workspaceId && b.workspaceId && a.workspaceId === b.workspaceId) return true
+    if (a.workspaceId && b.workspaceId) return a.workspaceId === b.workspaceId
     const pa = getNormPath(a)
     const pb = getNormPath(b)
     if (pa && pb && pa === pb) return true
@@ -333,6 +330,9 @@ function deduplicateWorkingTasks(
 export default function activate(orca: OrcaWorkerApi): void {
   const disposables: Disposable[] = []
   activeDisposables = disposables
+  let disposed = false
+  let jumping = false
+  disposables.push({ dispose: () => { disposed = true } })
 
   const projects = new Map<string, ProjectSummary>()
   const workspaces = new Map<string, WorkspaceSummary>()
@@ -560,11 +560,11 @@ export default function activate(orca: OrcaWorkerApi): void {
         cliUpdatedAt = result.collectedAt
         if (result.available) {
           clearDegraded('orca.cli')
-          cliAgents = result.agents
-          cliRepos = result.repos ?? []
+          cliAgents = result.agents.map(row => ({ ...row, hostId: hostKey(row.hostId) }))
+          cliRepos = (result.repos ?? []).map(repo => ({ ...repo, hostId: hostKey(repo.hostId) }))
           cliBotItems = result.botItems
           cliBotWorks = result.botWorks ?? []
-          cliHosts = result.hosts
+          cliHosts = result.hosts.map(host => ({ ...host, id: hostKey(host.id) }))
           await prefetchActiveBotItemDetails(cliBotItems)
         } else {
           cliAgents = []
@@ -881,7 +881,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       workspaceId: t.workspaceId,
       workspaceName: t.workspaceName,
       terminalId: t.terminalId,
-      terminalHandle: t.terminalHandle ?? t.terminalId ?? formatSessionHandle(t.sessionId),
+      terminalHandle: terminalHandleOf(t.terminalHandle, t.terminalId),
       sessionId: t.sessionId,
       canFocus: t.canFocus,
       latestTool: t.latestTool,
@@ -933,7 +933,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       workspaceHostName: t.hostName,
       workspaceIsRemote: t.isRemote,
       workspacePath: t.pathShort,
-      workspaceTerminalHandle: t.terminalHandle ?? t.terminalId ?? formatSessionHandle(t.sessionId)
+      workspaceTerminalHandle: terminalHandleOf(t.terminalHandle, t.terminalId)
     })
 
     if (!resolvedWorkspace.workspaceId && !resolvedWorkspace.workspaceIsRemote) {
@@ -957,15 +957,12 @@ export default function activate(orca: OrcaWorkerApi): void {
         return (b.startedAt ?? 0) - (a.startedAt ?? 0)
       })
       for (const work of orderedWorks) {
-        if (work.server && work.server !== 'local') {
-          const remoteCli = cliAgents.find(
-            (c) =>
-              c.isRemote &&
-              (c.hostName === work.server || c.hostId === work.server) &&
-              (!work.workspace ||
-                c.workspaceName.toLowerCase() === work.workspace.toLowerCase() ||
-                c.branch?.toLowerCase() === work.workspace.toLowerCase())
-          )
+        if (work.server && hostKey(work.server) !== 'local') {
+          const name = work.workspace?.toLowerCase()
+          const candidates = cliAgents.filter(c => c.isRemote && c.worktreeId && name &&
+            (c.hostName === work.server || c.hostId === hostKey(work.server)) &&
+            (c.workspaceName.toLowerCase() === name || c.branch?.toLowerCase() === name))
+          const remoteCli = new Set(candidates.map(row => row.worktreeId)).size === 1 ? candidates[0] : undefined
           resolvedWorkspace = {
             workspaceId: remoteCli?.worktreeId ?? null,
             workspaceName: remoteCli?.workspaceName ?? work.workspace ?? work.server,
@@ -973,10 +970,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             workspaceHostName: remoteCli?.hostName ?? work.server,
             workspaceIsRemote: true,
             workspacePath: shortenPath(remoteCli?.path ?? work.workspace),
-            workspaceTerminalHandle:
-              remoteCli?.terminalHandle ??
-              remoteCli?.terminalId ??
-              formatSessionHandle(remoteCli?.sessionId)
+            workspaceTerminalHandle: terminalHandleOf(remoteCli?.terminalHandle, remoteCli?.terminalId)
           }
           break
         }
@@ -992,12 +986,12 @@ export default function activate(orca: OrcaWorkerApi): void {
             resolvedWorkspace = {
               workspaceId: matchedLocalWs.id,
               workspaceName: matchedLocalWs.name,
-              workspaceHostId: matchedLocalWs.hostId ?? 'local',
+              workspaceHostId: hostKey(matchedLocalWs.hostId),
               workspaceHostName:
-                matchedLocalWs.hostId && matchedLocalWs.hostId !== 'local'
+                hostKey(matchedLocalWs.hostId) !== 'local'
                   ? matchedLocalWs.hostId
                   : '本机',
-              workspaceIsRemote: Boolean(matchedLocalWs.hostId && matchedLocalWs.hostId !== 'local'),
+              workspaceIsRemote: Boolean(hostKey(matchedLocalWs.hostId) !== 'local'),
               workspacePath: shortenPath(matchedLocalWs.path),
               workspaceTerminalHandle: null
             }
@@ -1021,11 +1015,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       const botWsFromList =
         Array.from(workspaces.values()).find(
           (ws) =>
-            (!ws.hostId || ws.hostId === 'local') &&
+            (hostKey(ws.hostId) === 'local') &&
             ws.name.trim().toLowerCase() === botLower
         ) ??
         Array.from(workspaces.values()).find((ws) => {
-          if (ws.hostId && ws.hostId !== 'local') return false
+          if (hostKey(ws.hostId) !== 'local') return false
           const normPath = normalizePathForMatch(ws.path)?.toLowerCase() ?? ''
           if (!normPath.includes('/.orca/bots/') && !normPath.includes('\\.orca\\bots\\')) {
             return false
@@ -1080,7 +1074,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const now = Date.now()
     const canResumeCap = orca.host.has('agent.resume')
     const canFocusWorkspace = orca.host.has('workspace.open')
-    const canFocusTerminal = orca.host.has('terminal.focus')
+    const canFocusTerminal = cliAvailable
     const tasks: AgentTaskItem[] = []
     const workspacesWithLiveAgents = new Set<string>()
     const representedSessionIds = new Set<string>()
@@ -1238,7 +1232,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     // Merge local Host API projects + CLI repos from local and all reachable remote hosts
     const cliHostNameById = new Map<string, string>()
     for (const h of cliHosts) {
-      cliHostNameById.set(h.id, h.name)
+      cliHostNameById.set(hostKey(h.id), h.name)
     }
 
     const hostProjects: HostProject[] = []
@@ -1274,7 +1268,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         hiddenLocalProjects.push(p)
         continue
       }
-      const hostId = p.hostId || 'local'
+      const hostId = hostKey(p.hostId)
       const isRemote = hostId !== 'local'
       const hostLabel = isRemote ? (cliHostNameById.get(hostId) ?? hostId) : '本机'
       upsertHostProject({
@@ -1343,7 +1337,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       const project = ws?.projectId ? projects.get(ws.projectId) : undefined
 
       const recordTitles = [record.taskTitle, record.title]
-      const matchedCli = findMatchingLocalCli(record, wsId, ws?.path ?? null, recordTitles)
+      const matchedCli = hostKey(ws?.hostId) === 'local'
+        ? findMatchingLocalCli(record, wsId, ws?.path ?? null, recordTitles)
+        : undefined
       if (matchedCli) consumedCliKeys.add(matchedCli.key)
 
       const mergedTitles = [
@@ -1438,12 +1434,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       ) || null
       const { silentMs, stalled } = computeStallInfo(effectiveState, lastEventAt, now)
 
+      // A title match can enrich the card, but cannot redirect its live session or terminal.
       const mergedSessionId = record.sessionId ?? matchedCli?.sessionId ?? session?.sessionId ?? null
-      const mergedTerminalId = record.terminalId ?? matchedCli?.terminalId ?? null
-      const mergedTerminalHandle =
-        matchedCli?.terminalHandle ??
-        mergedTerminalId ??
-        formatSessionHandle(mergedSessionId)
+      const sameTarget = !record.sessionId ||
+        normalizeSessionId(record.sessionId) === normalizeSessionId(matchedCli?.sessionId) ||
+        Boolean(record.terminalId && record.terminalId === matchedCli?.terminalId)
+      const mergedTerminalId = record.terminalId ?? (sameTarget ? matchedCli?.terminalId : null) ?? null
+      const mergedTerminalHandle = terminalHandleOf(mergedTerminalId, sameTarget ? matchedCli?.terminalHandle : null)
+      const agentHost = hostKey(ws?.hostId)
 
       tasks.push({
         id: record.key,
@@ -1455,9 +1453,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         projectName: project?.name ?? ws?.projectName ?? matchedCli?.repoName ?? '未分组项目',
         branch: normalizeBranchName(ws?.branch ?? matchedCli?.branch ?? session?.branch),
         pathShort: shortenPath(ws?.path ?? matchedCli?.path),
-        hostId: 'local',
-        hostName: '本机',
-        isRemote: false,
+        hostId: agentHost,
+        hostName: cliHostNameById.get(agentHost) ?? (agentHost === 'local' ? '本机' : '远端主机'),
+        isRemote: agentHost !== 'local',
         botName: matchedCli?.botName ?? null,
         terminalId: mergedTerminalId,
         terminalHandle: mergedTerminalHandle,
@@ -1476,18 +1474,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         stalled,
         focused: Boolean(wsId && wsId === focusedWorkspaceId),
         unread: Boolean(ws?.unread || matchedCli?.unread),
-        canFocus: Boolean(
-          (wsId && canFocusWorkspace) ||
-            (mergedTerminalId && canFocusTerminal) ||
-            (mergedTerminalHandle && cliAvailable)
-        ),
-        canResume: Boolean(
-          canResumeCap &&
-            effectiveState === 'idle' &&
-            wsId &&
-            mergedSessionId &&
-            isResumableAgent(agentName)
-        ),
+        canFocus: mergedTerminalHandle ? canFocusTerminal : Boolean(agentHost === 'local' && wsId && canFocusWorkspace),
+        canResume: false,
         messageCount: maxNullableNumber(
           session?.messageCount ?? null,
           cliSession?.messageCount ?? null
@@ -1574,7 +1562,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
       const wsIdForTask = localWs?.id ?? cli.worktreeId
       const cliTerminalHandle =
-        cli.terminalHandle ?? cli.terminalId ?? formatSessionHandle(cli.sessionId)
+        terminalHandleOf(cli.terminalHandle, cli.terminalId)
       const matchedHostProject = findMatchingHostProject(
         cli.hostId,
         cli.repoId,
@@ -1620,21 +1608,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         stalled,
         focused: Boolean(!cli.isRemote && localWs && localWs.id === focusedWorkspaceId),
         unread: cli.unread,
-        canFocus: cli.isRemote
-          ? true
-          : Boolean(
-              (localWs && canFocusWorkspace) ||
-                (cli.terminalId && canFocusTerminal) ||
-                (cliTerminalHandle && cliAvailable)
-            ),
-        canResume: Boolean(
-          !cli.isRemote &&
-            canResumeCap &&
-            cli.state === 'idle' &&
-            localWs &&
-            cli.sessionId &&
-            isResumableAgent(cli.agent)
-        ),
+        canFocus: cliTerminalHandle ? canFocusTerminal : Boolean(!cli.isRemote && wsIdForTask && canFocusWorkspace),
+        canResume: false,
         messageCount: session?.messageCount ?? null,
         totalTokens: session?.totalTokens ?? null,
         lastAsked: cli.lastAsked,
@@ -1678,12 +1653,12 @@ export default function activate(orca: OrcaWorkerApi): void {
         projectName: ws.projectName,
         branch: normalizeBranchName(ws.branch),
         pathShort: shortenPath(ws.path),
-        hostId: ws.hostId ?? 'local',
-        hostName: ws.hostId && ws.hostId !== 'local' ? ws.hostId : '本机',
-        isRemote: Boolean(ws.hostId && ws.hostId !== 'local'),
+        hostId: hostKey(ws.hostId),
+        hostName: cliHostNameById.get(hostKey(ws.hostId)) ?? (hostKey(ws.hostId) !== 'local' ? '远端主机' : '本机'),
+        isRemote: Boolean(hostKey(ws.hostId) !== 'local'),
         botName: null,
         terminalId: firstTerminalId,
-        terminalHandle: firstTerminalId,
+        terminalHandle: terminalHandleOf(firstTerminalId),
         terminalTitle: firstTerminalTitle,
         paneKey: null,
         sessionId: null,
@@ -1699,7 +1674,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         stalled,
         focused: ws.id === focusedWorkspaceId,
         unread: ws.unread,
-        canFocus: Boolean(canFocusWorkspace || (firstTerminalId && canFocusTerminal)),
+        canFocus: terminalHandleOf(firstTerminalId) ? canFocusTerminal : Boolean(hostKey(ws.hostId) === 'local' && canFocusWorkspace),
         canResume: false,
         messageCount: null,
         totalTokens: null,
@@ -1733,7 +1708,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       const wsId = resolveWorkspaceId(session.workspaceId)
       const ws = wsId ? workspaces.get(wsId) : undefined
       const project = ws?.projectId ? projects.get(ws.projectId) : undefined
-      const isLocalSession = !session.hostId || session.hostId === 'local'
+      const sessionHost = hostKey(session.hostId || ws?.hostId)
+      const historyBot = wsId && ws?.kind === 'folder' && cliAgents.find(row =>
+        row.botHome && !row.isRemote && row.worktreeId && resolveWorkspaceId(row.worktreeId, row.path) === wsId)
+      const isLocalSession = sessionHost === 'local' && hostKey(ws?.hostId) === 'local'
       // Never promote stale `listSessions` running:true to 'working' when real-time local sources
       // (`agents.list` or `orca worktree ps`) are active and did not report this session as working.
       const state: AgentState =
@@ -1751,12 +1729,12 @@ export default function activate(orca: OrcaWorkerApi): void {
         projectName: project?.name ?? ws?.projectName ?? '历史会话',
         branch: normalizeBranchName(session.branch ?? ws?.branch),
         pathShort: shortenPath(ws?.path),
-        hostId: session.hostId || ws?.hostId || 'local',
-        hostName: session.hostId && session.hostId !== 'local' ? session.hostId : '本机',
-        isRemote: Boolean(session.hostId && session.hostId !== 'local'),
-        botName: null,
+        hostId: sessionHost,
+        hostName: cliHostNameById.get(sessionHost) ?? (isLocalSession ? '本机' : '远端主机'),
+        isRemote: !isLocalSession,
+        botName: historyBot ? historyBot.botName : null,
         terminalId: null,
-        terminalHandle: formatSessionHandle(session.sessionId),
+        terminalHandle: null,
         terminalTitle: null,
         paneKey: null,
         sessionId: session.sessionId,
@@ -1772,9 +1750,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         stalled,
         focused: Boolean(wsId && wsId === focusedWorkspaceId),
         unread: false,
-        canFocus: Boolean(wsId && canFocusWorkspace),
+        canFocus: false,
         canResume: Boolean(
-          canResumeCap && state !== 'working' && wsId && isResumableAgent(session.agent)
+          isLocalSession && canResumeCap && state !== 'working' && wsId && isResumableAgent(session.agent)
         ),
         messageCount: session.messageCount,
         totalTokens: session.totalTokens,
@@ -1884,7 +1862,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       return a.name.localeCompare(b.name)
     })
 
-    const agentAttention = blocked + waiting
+    const agentAttention = dedupedTasks.filter(agentNeedsAttention).length
     const needsAttention = agentAttention + botNeedsYou
     const activeBotItems = botInProgress + botWaiting
     const offlineHosts = hosts.filter((h) => !h.reachable).length
@@ -1952,10 +1930,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       })),
       ...hiddenLocalProjects.map((p) => ({
         ...p,
-        hostName: p.hostId && p.hostId !== 'local' ? (cliHostNameById.get(p.hostId) ?? p.hostId) : '本机',
-        isRemote: Boolean(p.hostId && p.hostId !== 'local'),
-        hostIds: [p.hostId ?? 'local'],
-        hostNames: [p.hostId && p.hostId !== 'local' ? (cliHostNameById.get(p.hostId) ?? p.hostId) : '本机']
+        hostName: hostKey(p.hostId) !== 'local' ? (cliHostNameById.get(hostKey(p.hostId)) ?? hostKey(p.hostId)) : '本机',
+        isRemote: Boolean(hostKey(p.hostId) !== 'local'),
+        hostIds: [hostKey(p.hostId)],
+        hostNames: [hostKey(p.hostId) !== 'local' ? (cliHostNameById.get(hostKey(p.hostId)) ?? hostKey(p.hostId)) : '本机']
       }))
     ].sort((a, b) => {
       const nameDiff = a.name.localeCompare(b.name)
@@ -2125,7 +2103,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             id: p.id,
             name: p.name,
             kind: p.kind,
-            hostId: p.hostId,
+            hostId: hostKey(p.hostId),
             path: p.path,
             hidden: Boolean(p.hidden)
           })
@@ -2151,7 +2129,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             projectName,
             path: w.path,
             branch: normalizeBranchName(w.branch),
-            hostId: w.hostId,
+            hostId: hostKey(w.hostId),
             focused: w.id === focusedWorkspaceId,
             terminalCount: w.status?.terminalCount ?? 0,
             statusState: w.status?.state ?? null,
@@ -2959,222 +2937,188 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   )
 
+  // A copy is always an explicit gesture. Keep IDs off command lines and never invoke a shell.
+  disposables.push(
+    orca.panels.handle('monitor.copyId', async ({ value }) => {
+      const failed = { ok: false, message: '复制失败，请手动选取下方 ID' }
+      if (typeof value !== 'string' || !/^[A-Za-z0-9:_.-]{1,256}$/.test(value)) return failed
+      if (!existsSync('/usr/bin/pbcopy')) return { ok: false, message: '当前系统暂不支持自动复制，请手动选取下方 ID' }
+      return new Promise<{ ok: boolean; message: string }>((resolve) => {
+        const child = execFile('/usr/bin/pbcopy', [], { timeout: 2000 }, (error) => {
+          resolve(error ? failed : { ok: true, message: '已复制会话 ID' })
+        })
+        if (!child.stdin) {
+          child.kill?.()
+          return resolve(failed)
+        }
+        child.stdin.on('error', () => resolve(failed))
+        child.stdin.end(value)
+      })
+    })
+  )
+
   disposables.push(
     orca.panels.handle('monitor.focusTask', async (input) => {
-      let workspaceOpened = false
-      let terminalFocused = false
-      let switchedViaCli = false
-      const errors: string[] = []
+      const failure = (message: string) => ({
+        ok: false, workspaceOpened: false, terminalFocused: false, message
+      })
+      if (jumping || disposed) return failure('正在定位，请稍候')
+      jumping = true
+      try {
+        return await jump()
+      } finally {
+        jumping = false
+      }
 
-      const hostLabel = input.hostName || input.hostId || '远端主机'
-      const wsLabel = input.workspaceName || input.workspaceId || '对应工作区'
-      const effectiveHandle =
-        input.terminalHandle?.trim() ||
-        input.terminalId?.trim() ||
-        formatSessionHandle(input.sessionId)
-      const collector = getActiveOrcaCliCollector()
-
-      if (input.isRemote) {
-        // If caller specifically asked to open workspace, check local proxy first, then remote chat handle, then clear hint
-        if (input.preferWorkspace) {
-          if (input.workspaceId && workspaces.has(input.workspaceId) && orca.host.has('workspace.open')) {
-            try {
-              await orca.host.call('workspace.open', { workspaceId: input.workspaceId })
-              return {
-                ok: true,
-                workspaceOpened: true,
-                terminalFocused: false,
-                switchedViaCli: false,
-                message: `已打开远端主机「${hostLabel}」工作区「${wsLabel}」`
-              }
-            } catch (err: unknown) {
-              errors.push(errorMessageOf(err))
-            }
-          }
-          const envSelector = input.hostName || input.hostId || null
-          if (effectiveHandle && envSelector && collector.switchTerminal) {
-            try {
-              const switchRes = await collector.switchTerminal({
-                terminalHandle: effectiveHandle,
-                environment: envSelector
-              })
-              if (switchRes.ok) {
-                return {
-                  ok: true,
-                  workspaceOpened: false,
-                  terminalFocused: true,
-                  switchedViaCli: true,
-                  message: `已切换到远端主机「${hostLabel}」的关联对话（工作区：${wsLabel}）`
-                }
-              }
-              if (switchRes.errorMessage) errors.push(switchRes.errorMessage)
-            } catch (err: unknown) {
-              errors.push(errorMessageOf(err))
-            }
-          }
-          return {
-            ok: false,
-            workspaceOpened: false,
-            terminalFocused: false,
-            switchedViaCli: false,
-            message:
-              errors.length > 0
-                ? `无法打开远端主机「${hostLabel}」工作区「${wsLabel}」：${errors.join('；')}`
-                : `该任务工作区位于远端主机「${hostLabel}」（${wsLabel}），请在 Orca 左侧远端环境列表中打开查看`
-          }
+      async function jump() {
+        // A Bot item's linked worktree can belong to a different, even remote, worker.
+        // Resolve the source chat only via an exact local session or its Bot home.
+        const source = input.sourceBot?.trim()
+        let session = normalizeSessionId(input.sessionId || (input.terminalHandle?.startsWith('orca_session_id:')
+          ? input.terminalHandle : null))
+        const localBotRows = cliAgents.filter(row => !row.isRemote && row.workspaceKind === 'folder' &&
+          row.botHome && row.botName && row.worktreeId?.trim())
+        const mappedId = (row: CliAgentEntry) => resolveWorkspaceId(row.worktreeId, row.path)
+        const sourceRows = source ? localBotRows.filter(row =>
+          row.botName?.toLowerCase() === source.toLowerCase()) : []
+        const origin = sourceRows.find(row => session && normalizeSessionId(row.sessionId) === session) ?? sourceRows[0]
+        const workspaceId = source ? (origin && mappedId(origin)) : input.workspaceId
+        const workspace = workspaceId ? workspaces.get(workspaceId) : undefined
+        const environment = source ? 'local' : hostKey(input.hostId || workspace?.hostId)
+        const remote = !source && (input.isRemote || environment !== 'local')
+        if (hostKey(workspace?.hostId) !== 'local' && hostKey(workspace?.hostId) !== environment) {
+          return failure('工作区位于其他主机，请在左侧选择')
         }
-
-        const envSelector = input.hostName || input.hostId || null
-        if (effectiveHandle && envSelector && collector.switchTerminal) {
+        const hosts = remote ? cliHosts.filter(h => !h.isLocal && hostKey(h.id) !== 'local' &&
+          (environment === 'local' ? h.name === input.hostName : hostKey(h.id) === environment || h.name === environment)
+        ) : []
+        const host = hosts.length === 1 ? hosts[0] : undefined
+        const hostName = host?.name || input.hostName || '远端主机'
+        const label = truncateText(origin?.workspaceName || input.workspaceName || workspace?.name || '工作区', 22)
+        const hasChat = !input.preferWorkspace && Boolean(session)
+        const terminal = !source && !input.preferWorkspace
+          ? terminalHandleOf(input.terminalId, input.terminalHandle)
+          : null
+        const collector = getActiveOrcaCliCollector()
+        if (remote && !host) return failure(`无法确认 ${hostName} · ${label} 的连接，请刷新`)
+        if (host && !host.reachable) return failure(`${hostName} 离线，暂无法跳转`)
+        if (terminal) {
+          if (!collector.switchTerminal) return failure('终端切换暂不可用')
           try {
-            const switchRes = await collector.switchTerminal({
-              terminalHandle: effectiveHandle,
-              environment: envSelector
+            const result = await collector.switchTerminal({
+              terminalHandle: terminal,
+              ...(host ? { environment: hostKey(host.id) } : {})
             })
-            if (switchRes.ok) {
-              return {
-                ok: true,
-                workspaceOpened: false,
-                terminalFocused: true,
-                switchedViaCli: true,
-                message: `已跳转到远端主机「${hostLabel}」的对话`
-              }
+            if (result.ok) return {
+              ok: true, workspaceOpened: false, terminalFocused: true, switchedViaCli: true,
+              message: host ? `已切换到 ${hostName} 的终端` : '已切换到终端'
             }
-            if (switchRes.errorMessage) {
-              errors.push(switchRes.errorMessage)
+            orca.log(`terminal switch: ${result.errorCode ?? 'unconfirmed'}`)
+            switch (result.errorCode) {
+              case 'remote_runtime_unavailable': return failure(`${hostName} 暂时无法连接`)
+              case 'terminal_exited':
+              case 'terminal_handle_stale': return failure('终端已关闭或已变更，请刷新')
+              case 'timeout': return failure('切换终端超时，请重试')
+              case 'not_navigated': return failure('窗口未确认切换，请在左侧检查终端')
+              default: return failure('未能切换终端，请刷新后重试')
             }
-          } catch (err: unknown) {
-            errors.push(errorMessageOf(err))
+          } catch (error) {
+            orca.log(`terminal switch: ${errorMessageOf(error)}`)
+            return failure('终端切换请求失败，请检查 Orca 连接')
           }
         }
 
-        // Fallback: open local workspace proxy if present in Host API
-        if (input.workspaceId && workspaces.has(input.workspaceId) && orca.host.has('workspace.open')) {
+        if (!remote && session && hasChat && collector.resolveSession &&
+            !cliAgents.some(row => !row.isRemote && normalizeSessionId(row.sessionId) === session)) {
           try {
-            await orca.host.call('workspace.open', { workspaceId: input.workspaceId })
-            workspaceOpened = true
-          } catch {
-            // Fall through to graceful remote location hint
+            session = await collector.resolveSession(session) ?? session
+          } catch (error) {
+            orca.log(`agent show: ${errorMessageOf(error)}`)
+            return failure('无法确认会话，请刷新后重试')
           }
         }
-        if (workspaceOpened) {
+        const bot = source || (!remote && workspaceId
+          ? localBotRows.find(row => mappedId(row) === workspaceId)?.botName : null)
+        if (disposed) return failure('插件已更新，请重试')
+        if (bot && session && hasChat && collector.openBotChat) {
+          try {
+            const result = await collector.openBotChat(bot, session, input.reopen === true)
+            if (result === 'focused') return {
+              ok: true, workspaceOpened: true, terminalFocused: false, switchedViaCli: true,
+              message: `已跳转到 ${bot} 的对话`
+            }
+            if (result === 'closed') return { ...failure('对话已关闭，可在详情中重新打开'), canReopen: true }
+            if (result === 'unconfirmed') return failure('未确认选中对话，请检查 Bot 标签栏')
+            if (input.reopen) return failure('未找到可重开的对话，请查看 Bot 历史')
+          } catch (error) {
+            orca.log(`bot chats open: ${errorMessageOf(error)}`)
+            return failure(input.reopen ? '无法重开，请查看 Bot 历史' : '无法打开对话，请检查 Bot 标签栏')
+          }
+        }
+        if (!workspaceId) return failure(remote ? `请在 ${hostName} 下选择 ${label}` : '未找到工作区，请刷新')
+        const openLocal = async () => {
+          if (!orca.host.has('workspace.open')) return false
+          const result = await orca.host.call('workspace.open', { workspaceId })
+          return result.opened === true
+        }
+        const rows = cliAgents.filter(row => row.worktreeId && (host
+          ? row.isRemote && row.hostId === hostKey(host.id) && row.worktreeId === workspaceId
+          : !row.isRemote && mappedId(row) === workspaceId))
+        const row = hasChat ? rows.find(entry => normalizeSessionId(entry.sessionId) === session) : rows[0]
+        if (!bot && (remote || hasChat) && row?.worktreeId && collector.navigateDesktop) {
+          const title = row.conversationName
+          if (hasChat && title && rows.filter(other => other.conversationName === title).length !== 1) {
+            return failure(`${label} 有同名对话，请手动选择`)
+          }
+          // Only a long, unique prompt can stand in for a missing AX selection flag.
+          const prompt = row.lastAsked?.replace(/\s+/g, ' ').trim().slice(0, 48)
+          const uniquePrompt = prompt && prompt.length >= 16 && !rows.some(other =>
+            other !== row && other.lastAsked?.replace(/\s+/g, ' ').trim().startsWith(prompt)) ? prompt : null
+          const chat = hasChat && session && title
+            ? { title, session, uniquePrompt } : undefined
+          try {
+            const result = await collector.navigateDesktop({
+              hostId: row.hostId, hostName: row.hostName, project: row.repoName,
+              workspace: row.workspaceName, workspaceKey: row.worktreeId, chat,
+              openLocal: remote ? undefined : openLocal, cancelled: () => disposed
+            })
+            if (result.ok && hasChat && !chat) return {
+              ...failure(`已切到 ${label}，请在对话栏点选`), workspaceOpened: true
+            }
+            return { ...result, terminalFocused: false }
+          } catch (error) {
+            const code = errorMessageOf(error)
+            orca.log(`desktop navigation: ${code}`)
+            return failure(/accessibility|permission|denied/i.test(code)
+              ? '请允许 Orca 使用辅助功能，或在左侧手动选择'
+              : `未确认定位，请手动选择 ${row.hostName} · ${label}`)
+          }
+        }
+        if (remote) return failure(`请在 ${hostName} 下选择 ${label}`)
+        if (!orca.host.has('workspace.open')) return failure('当前版本无法打开工作区')
+        try {
+          if (!await openLocal()) return failure('窗口未确认打开工作区')
           return {
-            ok: true,
-            workspaceOpened: true,
-            terminalFocused: false,
-            switchedViaCli: false,
-            message: `已切换到远端主机「${hostLabel}」工作区「${wsLabel}」`
+            ok: !hasChat, workspaceOpened: true, terminalFocused: false,
+            message: bot && normalizeSessionId(origin?.sessionId) !== session ? `已打开 ${label}，来源对话未在当前列表中`
+              : hasChat ? `已打开 ${label}，请在左侧点选对话` : `已打开 ${label}`
           }
+        } catch (error) {
+          orca.log(`workspace.open: ${errorMessageOf(error)}`)
+          return failure(`未能打开${label}，请刷新后重试`)
         }
-        return {
-          ok: false,
-          workspaceOpened: false,
-          terminalFocused: false,
-          switchedViaCli: false,
-          message:
-            errors.length > 0
-              ? `跳转远端主机「${hostLabel}」工作区「${wsLabel}」失败：${errors.join('；')}`
-              : `该会话位于远端主机「${hostLabel}」的工作区「${wsLabel}」，请在 Orca 左侧远端环境列表中打开查看`
-        }
-      }
-
-      // Local workspace-only jump requested explicitly (e.g. Bot task card "打开工作区" button)
-      if (input.preferWorkspace) {
-        if (input.workspaceId && orca.host.has('workspace.open')) {
-          try {
-            await orca.host.call('workspace.open', { workspaceId: input.workspaceId })
-            return {
-              ok: true,
-              workspaceOpened: true,
-              terminalFocused: false,
-              switchedViaCli: false,
-              message: `已打开工作区「${wsLabel}」`
-            }
-          } catch (err: unknown) {
-            errors.push(`打开工作区失败：${errorMessageOf(err)}`)
-          }
-        }
-        return {
-          ok: false,
-          workspaceOpened: false,
-          terminalFocused: false,
-          switchedViaCli: false,
-          message:
-            errors.join('；') || `当前任务暂未关联可打开的本机工作区（${wsLabel}）`
-        }
-      }
-
-      // Local chain:
-      // 1) Host API terminal.focus (and workspace.open when workspaceId is known alongside terminalId)
-      if (input.terminalId) {
-        if (input.workspaceId && orca.host.has('workspace.open')) {
-          try {
-            await orca.host.call('workspace.open', { workspaceId: input.workspaceId })
-            workspaceOpened = true
-          } catch (err: unknown) {
-            errors.push(`切换工作区失败：${errorMessageOf(err)}`)
-          }
-        }
-        if (orca.host.has('terminal.focus')) {
-          try {
-            const res = await orca.host.call('terminal.focus', { terminalId: input.terminalId })
-            terminalFocused = Boolean(res.focused)
-          } catch (err: unknown) {
-            errors.push(`聚焦终端失败：${errorMessageOf(err)}`)
-          }
-        }
-      }
-
-      // 2) Fallback to CLI `orca terminal switch --terminal <handle>` for structured sessions (orca_session_id:...) or when terminal.focus returned false
-      if (!terminalFocused && effectiveHandle && collector.switchTerminal) {
-        try {
-          const switchRes = await collector.switchTerminal({
-            terminalHandle: effectiveHandle
-          })
-          if (switchRes.ok) {
-            terminalFocused = true
-            switchedViaCli = true
-          } else if (switchRes.errorMessage) {
-            errors.push(`切换对话失败：${switchRes.errorMessage}`)
-          }
-        } catch (err: unknown) {
-          errors.push(`切换对话失败：${errorMessageOf(err)}`)
-        }
-      }
-
-      // 3) Final fallback: open workspace via Host API if not already opened and terminal was not focused
-      if (!terminalFocused && !workspaceOpened && input.workspaceId && orca.host.has('workspace.open')) {
-        try {
-          await orca.host.call('workspace.open', { workspaceId: input.workspaceId })
-          workspaceOpened = true
-        } catch (err: unknown) {
-          errors.push(`切换工作区失败：${errorMessageOf(err)}`)
-        }
-      }
-
-      const ok = workspaceOpened || terminalFocused
-      return {
-        ok,
-        workspaceOpened,
-        terminalFocused,
-        switchedViaCli,
-        message: ok
-          ? terminalFocused
-            ? workspaceOpened
-              ? '已跳转到对应工作区与对话'
-              : '已跳转到对应对话'
-            : errors.length > 0
-              ? `未能直接定位具体对话（${errors[0]}），已切换到对应工作区`
-              : '已切换到对应工作区'
-          : errors.join('；') || `当前条目「${wsLabel}」暂无可直接跳转的对话句柄`
       }
     })
   )
 
   disposables.push(
     orca.panels.handle('monitor.resumeSession', async (input) => {
+      const workspace = workspaces.get(input.workspaceId)
+      if (hostKey(workspace?.hostId) !== 'local') {
+        return { ok: false, message: '请在原主机恢复会话' }
+      }
       if (!orca.host.has('agent.resume')) {
-        return { ok: false, message: '当前 Orca 版本不支持恢复会话 (agent.resume)' }
+        return { ok: false, message: '当前 Orca 版本不支持恢复会话' }
       }
       if (!isResumableAgent(input.agent)) {
         return { ok: false, message: `Agent 类型「${input.agent}」暂不支持按会话 ID 恢复` }
@@ -3186,23 +3130,17 @@ export default function activate(orca: OrcaWorkerApi): void {
           agent: input.agent,
           sessionId: input.sessionId
         })
-        if (res.terminalId && orca.host.has('terminal.focus')) {
-          await orca.host.call('terminal.focus', { terminalId: res.terminalId }).catch(() => null)
-        }
-        const snapshot = await refreshAll({ forceCli: false })
-        orca.panels.post('monitor.snapshot', snapshot)
+        if (!disposed) void refreshAll({ forceCli: false }).then((next) => {
+          if (!disposed) orca.panels.post('monitor.snapshot', next)
+        })
+          .catch(() => recordDegraded('refresh', '恢复后请手动刷新'))
         return {
-          ok: true,
-          terminalId: res.terminalId,
-          started: res.started,
-          message: res.started ? '已恢复会话并聚焦到新终端' : '该会话已在终端中运行，已尝试聚焦'
+          ok: true, terminalId: res.terminalId, started: res.started,
+          message: res.started ? '已在后台终端恢复会话' : '会话已在终端中运行'
         }
-      } catch (err: unknown) {
-        const hostErr = err as HostCallError
-        return {
-          ok: false,
-          message: `恢复会话失败：${hostErr?.message ?? errorMessageOf(err)}`
-        }
+      } catch (error) {
+        orca.log(`agent.resume: ${errorMessageOf(error)}`)
+        return { ok: false, message: '未能恢复会话，请检查本机工作区和历史记录' }
       }
     })
   )
@@ -3226,7 +3164,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
 
       const { counts } = snapshot
-      return `全局 Agent 状态：运行中 ${counts.working} · 需你处理 ${counts.needsAttention} · 进行中任务 ${counts.activeBotItems} · 未读/空闲 ${counts.unreadOrIdle} · 自动化 ${counts.automations}`
+      return `全局 Agent 状态：运行中 ${counts.working} · 需关注 ${counts.needsAttention} · 进行中任务 ${counts.activeBotItems} · 未读/空闲 ${counts.unreadOrIdle} · 自动化 ${counts.automations}`
     })
   )
 
@@ -3246,9 +3184,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         // ignore transient background refresh errors
       })
   }, CLI_REFRESH_INTERVAL_MS)
-  if (timer && typeof (timer as { unref?: () => void }).unref === 'function') {
-    ;(timer as { unref: () => void }).unref()
-  }
+  const nodeTimer = timer as unknown as { unref?: () => void }
+  nodeTimer.unref?.()
   activeRefreshTimer = timer
 
   // Kick off initial aggregation so the status bar reflects real state immediately.
