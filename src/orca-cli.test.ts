@@ -709,3 +709,54 @@ test('resolves provider IDs only from the specific local Orca correction', async
   assert.equal(await cli.resolveSession!(provider), null)
   assert.equal(await cli.resolveSession!('not-a-uuid'), null)
 })
+
+test('reads ten entries from the issuing environment only and checks session identity', async () => {
+  const commands: string[][] = []
+  const collector = createOrcaCliCollector({ bin: '/fake/orca', executor: async (_bin, args) => {
+    commands.push([...args])
+    return { exitCode: 0, stderr: '', stdout: JSON.stringify({ ok: true, result: { orcaSessionId: 'chat', entries: [1] } }) }
+  } })
+  const signal = new AbortController().signal
+  for (const host of ['local', 'env-h800']) {
+    assert.deepEqual(await collector.readRecent!(host, 'chat', signal), [1])
+    assert.deepEqual(commands.at(-1), ['agent', 'read', 'orca_session_id:chat', '--limit', '10', '--environment', host, '--json'])
+  }
+  await assert.rejects(collector.readRecent!('env-h800', 'other', signal))
+})
+
+test('native remote steps are parsed before summary estimation', () => {
+  const [row] = parseWorktreePsResult({ worktrees: [{ agents: [{ orcaSessionId: 'chat', progress: {
+    steps: [{ title: '读代码', status: 'done' }, { title: '调试', status: 'pending' }]
+  } }] }] }, { id: 'env-h800', name: 'h800-lck', isRemote: true }, NOW)
+  assert.equal(row.nativeProgress?.percent, 50)
+})
+
+test('history reads reject aborted or untrusted responses and bound the newest entries', async () => {
+  const stdout = JSON.stringify({ ok: true, result: { orcaSessionId: 'id', entries: Array.from({ length: 14 }, (_, i) => i) } })
+  let calls = 0
+  for (const extra of [{ exitCode: 1 }, { timedOut: true }, { stdout: '{"ok":false}' }, { stdout: 'invalid' }, {}]) {
+    const cli = createOrcaCliCollector({ bin: '/mock', executor: async () => {
+      calls++
+      return { exitCode: 0, stderr: '', stdout, ...extra }
+    } })
+    const c = new AbortController()
+    const p = cli.readRecent!('local', 'id', c.signal)
+    if (Object.keys(extra).length) await assert.rejects(p)
+    else assert.deepEqual(await p, [4, 5, 6, 7, 8, 9, 10, 11, 12, 13])
+    c.abort()
+    await assert.rejects(cli.readRecent!('local', 'id', c.signal))
+  }
+  assert.equal(calls, 5)
+})
+
+test('missing clocks, long previews and tool-only native progress are handled independently', () => {
+  const [a, b] = parseWorktreePsResult({ worktrees: [{ agents: ['甲', '乙'].map(x => ({
+    prompt: '问'.repeat(400) + x, lastAssistantMessage: '答'.repeat(400) + x,
+    toolName: 'TodoWrite', toolInput: { todos: [{ content: '验证', status: 'pending' }] }
+  })) }] }, { id: 'remote', name: 'host', isRemote: true }, NOW)
+  assert.ok(a.syntheticTime)
+  assert.equal(a.nativeProgress?.totalCount, 1)
+  assert.equal(a.lastSaid, b.lastSaid)
+  assert.notEqual(a.questionHash, b.questionHash)
+  assert.notEqual(a.replyHash, b.replyHash)
+})

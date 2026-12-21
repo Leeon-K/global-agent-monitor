@@ -3,6 +3,7 @@
 
 declare module 'node:child_process' {
   export interface ExecFileOptions {
+    signal?: AbortSignal
     timeout?: number
     maxBuffer?: number
     encoding?: string
@@ -22,9 +23,29 @@ declare module 'node:child_process' {
 }
 
 declare module 'node:fs' {
+  // Only existence checks are synchronous.
   export function existsSync(path: string): boolean
 }
 
 declare const process: {
   env: Record<string, string | undefined>
+}
+
+declare module 'node:crypto' {
+  export function createHash(name: string): { update(data: string): { digest(encoding: 'hex'): string } }
+}
+
+declare module 'node:fs/promises' {
+  export function readFile(path: string, encoding: 'utf8'): Promise<string>
+}
+declare module 'node:os' {
+  export function homedir(): string
+}
+
+declare module 'node:zlib' {
+  export function gzipSync(value: string): { toString(encoding: 'base64'): string }
+  export function gunzipSync(input: Uint8Array, options: { maxOutputLength: number }): { toString(encoding: 'utf8'): string }
+}
+declare module 'node:buffer' {
+  export const Buffer: { from(value: string, encoding: 'base64'): Uint8Array }
 }

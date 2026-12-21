@@ -255,7 +255,20 @@ export interface TaskToolPreview {
   startedAt: number
 }
 
+export type TrackingAction = 'join' | 'complete' | 'refresh' | 'undo'
+export interface TrackingView {
+  key: string
+  status: 'tracked' | 'completed' | 'available'
+  manualPin: boolean
+  unavailable?: boolean
+  question: string
+  estimate?: { percent: number; stage: string; summary: string }
+  pending?: boolean
+  fallback?: string
+}
+
 export interface AgentTaskItem {
+  tracking?: TrackingView
   id: string
   source: 'agent' | 'cli' | 'workspace' | 'session'
   workspaceId: string | null
@@ -351,6 +364,7 @@ export interface DegradedNotice {
 }
 
 export interface MonitorSnapshot {
+  aiEnabled?: boolean
   updatedAt: number
   cliUpdatedAt: number | null
   focusedWorkspaceId: string | null
@@ -376,6 +390,14 @@ export interface MonitorSnapshot {
 
 declare module 'orca' {
   interface PluginRequests {
+    'monitor.track': {
+      input: { key: string; action: TrackingAction; question: string }
+      output: { ok: boolean; snapshot?: MonitorSnapshot; message?: string }
+    }
+    'monitor.setAI': {
+      input: { enabled: boolean }
+      output: { ok: boolean; snapshot?: MonitorSnapshot; message?: string }
+    }
     'monitor.getSnapshot': {
       input: { forceRefresh?: boolean } | undefined
       output: MonitorSnapshot

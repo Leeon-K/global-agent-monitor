@@ -1,3 +1,5 @@
+import { ProgressTracker, TrackingError } from './tracking'
+import { relayConfig } from './summary'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
@@ -229,7 +231,8 @@ function maxNullableNumber(a: number | null, b: number | null): number | null {
  */
 function deduplicateWorkingTasks(
   tasks: AgentTaskItem[],
-  workspaces: Map<string, WorkspaceSummary>
+  workspaces: Map<string, WorkspaceSummary>,
+  confirmed: Set<string>
 ): AgentTaskItem[] {
   const result: AgentTaskItem[] = []
 
@@ -300,7 +303,11 @@ function deduplicateWorkingTasks(
 
     const matchIdx = result.findIndex((existing) => {
       if (existing.state !== 'working') return false
-      if (existing.hostId !== task.hostId) return false
+      if (hostKey(existing.hostId) !== hostKey(task.hostId)) return false
+      // Two simultaneous CLI sessions are distinct even if their generated titles match.
+      if (normalizeSessionId(existing.sessionId) !== normalizeSessionId(task.sessionId) &&
+          confirmed.has(hostKey(existing.hostId) + ':' + normalizeSessionId(existing.sessionId)) &&
+          confirmed.has(hostKey(task.hostId) + ':' + normalizeSessionId(task.sessionId))) return false
       if (!sameAgent(existing.agent, task.agent)) return false
       if (!sameWorkspace(existing, task)) return false
       if (isGenericSessionTitle(existing.title)) return false
@@ -333,6 +340,16 @@ export default function activate(orca: OrcaWorkerApi): void {
   let disposed = false
   let jumping = false
   disposables.push({ dispose: () => { disposed = true } })
+
+  const tracker = new ProgressTracker(orca.storage, () => {
+    if (!disposed && initialized) broadcastSnapshot()
+  }, (host, session, signal) => {
+    const collector = getActiveOrcaCliCollector()
+    if (!collector.readRecent) throw Error('history unavailable')
+    return collector.readRecent(host, session, signal)
+  }, undefined, relayConfig, () => Boolean(getActiveOrcaCliCollector().readRecent))
+  const trackingReady = tracker.load()
+  disposables.push(tracker)
 
   const projects = new Map<string, ProjectSummary>()
   const workspaces = new Map<string, WorkspaceSummary>()
@@ -1339,6 +1356,24 @@ export default function activate(orca: OrcaWorkerApi): void {
       return undefined
     }
 
+    // A workspace may host many same-agent chats. Only attribute workspace hooks
+    // when the target is unambiguous, never persist a neighbor's plan on idle chats.
+    const sessionsByWorkspace = new Map<string, Set<string>>()
+    const countSession = (workspace: string | null, id: string | null, fallback: string) => {
+      if (!workspace) return
+      const ids = sessionsByWorkspace.get(workspace) ?? new Set<string>()
+      ids.add(normalizeSessionId(id) ?? fallback)
+      sessionsByWorkspace.set(workspace, ids)
+    }
+    for (const c of localCliAgents) countSession(resolveWorkspaceId(c.worktreeId, c.path), c.sessionId, c.terminalId ?? c.key)
+    for (const a of liveAgents.values()) countSession(resolveWorkspaceId(a.workspaceId), a.sessionId, a.terminalId ?? a.key)
+    const sessionPlan = (term: string | null, wsId: string | null, agent: string | null) => {
+      const exact = term && progressByTarget.get('terminal:' + term)
+      if (exact) return exact
+      if (!wsId || (sessionsByWorkspace.get(wsId)?.size ?? 0) > 1) return null
+      return lookupTelemetry(progressByTarget, term, wsId, agent)
+    }
+
     // 1. Live agents from Host API (`agents.list` and `agent.status.changed`)
     for (const record of liveAgents.values()) {
       const wsId = resolveWorkspaceId(record.workspaceId)
@@ -1418,7 +1453,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         )
       })
 
-      const progress = lookupTelemetry(progressByTarget, record.terminalId, wsId, agentName)
+      const progress = sessionPlan(record.terminalId, wsId, agentName)
       const toolBreakdown = lookupTelemetry(toolBreakdownByTarget, record.terminalId, wsId, agentName)
       const hookLastEvent = lookupTelemetry(lastToolEventByTarget, record.terminalId, wsId, agentName)
 
@@ -1444,7 +1479,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       const { silentMs, stalled } = computeStallInfo(effectiveState, lastEventAt, now)
 
       // A title match can enrich the card, but cannot redirect its live session or terminal.
-      const mergedSessionId = record.sessionId ?? matchedCli?.sessionId ?? session?.sessionId ?? null
+      const rawId = normalizeSessionId(record.sessionId)
+      const exactPane = matchedCli && (Boolean(record.paneKey && record.paneKey === matchedCli.paneKey) ||
+        Boolean(rawId && extractPaneSessionIds(matchedCli.paneKey).includes(rawId)))
+      const mergedSessionId = (exactPane ? matchedCli?.sessionId : null) ??
+        record.sessionId ?? matchedCli?.sessionId ?? session?.sessionId ?? null
       const sameTarget = !record.sessionId ||
         normalizeSessionId(record.sessionId) === normalizeSessionId(matchedCli?.sessionId) ||
         Boolean(record.terminalId && record.terminalId === matchedCli?.terminalId)
@@ -1496,7 +1535,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         lastAsked: matchedCli?.lastAsked ?? null,
         lastSaid: matchedCli?.lastSaid ?? null,
         latestTool,
-        progress,
+        progress: progress ?? (sameTarget || exactPane ? matchedCli?.nativeProgress ?? null : null),
         toolBreakdown
       })
     }
@@ -1540,9 +1579,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         })
       }
 
-      const progress = !cli.isRemote
-        ? lookupTelemetry(progressByTarget, cli.terminalId, resolvedLocalWsId, cli.agent)
-        : null
+      const progress = cli.nativeProgress ?? (cli.isRemote ? null
+        : sessionPlan(cli.terminalId, resolvedLocalWsId, cli.agent))
       const toolBreakdown = !cli.isRemote
         ? lookupTelemetry(toolBreakdownByTarget, cli.terminalId, resolvedLocalWsId, cli.agent)
         : null
@@ -1773,8 +1811,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
     }
 
-    const dedupedTasks = deduplicateWorkingTasks(tasks, workspaces)
+    const confirmed = new Set(cliAgents.filter(a => a.sessionId).map(a => hostKey(a.hostId) + ':' + normalizeSessionId(a.sessionId)))
+    const dedupedTasks = deduplicateWorkingTasks(tasks, workspaces, confirmed)
     dedupedTasks.sort(compareTasks)
+    if (initialized && !disposed) {
+      tracker.reconcile(dedupedTasks, cliAgents, now)
+      if (tracker.storageError) recordDegraded('storage', '未能保存进度，请检查插件存储权限')
+      else clearDegraded('storage')
+    }
 
     // Reconcile per-host counts from merged tasks & hostProjects (excluding history sessions)
     const hostMap = new Map<string, HostStatus>()
@@ -1821,6 +1865,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     let unreadOrIdle = 0
 
     for (const task of dedupedTasks) {
+      if (task.tracking?.unavailable ||
+          (task.tracking?.status === 'completed' && task.state === 'idle' && !agentNeedsAttention(task))) continue
       if (task.state === 'working') working++
       else if (task.state === 'blocked') blocked++
       else if (task.state === 'waiting') waiting++
@@ -1871,7 +1917,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       return a.name.localeCompare(b.name)
     })
 
-    const agentAttention = dedupedTasks.filter(agentNeedsAttention).length
+    const agentAttention = dedupedTasks.filter(t => !t.tracking?.unavailable && agentNeedsAttention(t)).length
     const needsAttention = agentAttention + botNeedsYou
     const activeBotItems = botInProgress + botWaiting
     const offlineHosts = hosts.filter((h) => !h.reachable).length
@@ -1956,6 +2002,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     return {
       updatedAt: now,
+      aiEnabled: tracker.aiEnabled,
       cliUpdatedAt,
       focusedWorkspaceId,
       hosts,
@@ -2370,7 +2417,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
 
       // Await concurrent CLI collection (remote hosts + bot items + structured sessions)
-      await cliTask
+      await Promise.all([cliTask, trackingReady])
 
       initialized = true
       const snapshot = buildSnapshot()
@@ -2785,6 +2832,24 @@ export default function activate(orca: OrcaWorkerApi): void {
   )
 
   // --- Panel RPC handlers ---
+  async function trackingAction(update: () => Promise<void>) {
+    if (disposed) return { ok: false, message: '插件已更新，请刷新' }
+    try {
+      if (!initialized) await refreshAll()
+      await update()
+      if (!disposed) return { ok: true, snapshot: broadcastSnapshot() }
+    } catch (error) {
+      if (!disposed) return { ok: false, snapshot: broadcastSnapshot(),
+        message: error instanceof TrackingError ? error.message : '操作失败，请刷新后重试' }
+    }
+    return { ok: false, message: '插件已更新，请刷新' }
+  }
+
+  disposables.push(
+    orca.panels.handle('monitor.track', input =>
+      trackingAction(() => tracker.act(input.key, input.action, input.question, Date.now()))),
+    orca.panels.handle('monitor.setAI', input => trackingAction(() => tracker.setAI(input.enabled)))
+  )
 
   disposables.push(
     orca.panels.handle('monitor.getSnapshot', async (input) => {
@@ -3194,7 +3259,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!initialized || refreshPromise || cliRefreshPromise) return
     void refreshCliData(false)
       .then(() => {
-        broadcastSnapshot()
+        if (!disposed) broadcastSnapshot()
       })
       .catch(() => {
         // ignore transient background refresh errors

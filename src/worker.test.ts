@@ -1746,3 +1746,101 @@ test('list transitions retire stale active details, including late responses and
   }
   await worker.deactivate()
 })
+
+test('monitor.track persists across worker restarts and handles changes on the same paired session', async () => {
+  const host = mockHost()
+  const rows = (prompt: string, updatedAt: number) => parseWorktreePsResult({ worktrees: [
+    { worktreeId: 'remote', displayName: 'develop', agents: [{ orcaSessionId: 'sample', prompt, updatedAt,
+      progress: { steps: [{ title: '测试', status: 'pending' }] } }] }
+  ] }, { id: 'remote', name: 'host', isRemote: true }, NOW)
+  let agents = rows('v1', NOW)
+  setOrcaCliCollectorOverride({ collect: async () => emptyCliCollector({ agents }).collect() })
+  let w = await mountWorker(main, { host })
+  const snapshot = await w.request('monitor.getSnapshot')
+  const t = snapshot.tasks.find(t => t.sessionId === 'sample')!
+  assert.equal(t.progress?.currentStepTitle, '测试')
+  assert.equal(t.tracking?.status, 'tracked')
+  const args = { key: t.tracking!.key, question: t.tracking!.question }
+  await w.request('monitor.track', { ...args, action: 'complete' })
+  await w.deactivate()
+  agents = rows('v1', NOW + 500)
+  w = await mountWorker(main, { host })
+  const get = async () => (await w.request('monitor.getSnapshot', { forceRefresh: true })).tasks
+    .find(t => t.sessionId === 'sample')!.tracking!.status
+  assert.equal(await get(), 'completed')
+  agents = rows('v2', NOW + 1000)
+  assert.equal(await get(), 'tracked')
+  assert.deepEqual(w.refusals, [])
+  await w.deactivate()
+})
+
+test('same-title parallel sessions survive runtime:local normalization and ignore ambiguous workspace plans', async () => {
+  const host = createMultiProjectHost()
+  const agents = parseWorktreePsResult({ worktrees: [
+    { worktreeId: 'ws-alpha-feat', agents: [{ orcaSessionId: 'independent', state: 'working',
+      agentType: 'claude', conversationName: '独立工作', updatedAt: NOW }] },
+    { worktreeId: 'ws-beta-hotfix', agents: ['one', 'two'].map(orcaSessionId => ({
+      orcaSessionId, state: 'working', conversationName: '相同任务名称', agentType: 'codex', updatedAt: NOW
+    })) }
+  ] }, { id: 'runtime:local', name: '本机', isRemote: false }, NOW)
+  setOrcaCliCollectorOverride(emptyCliCollector({ agents }))
+  const w = await mountWorker(main, { host })
+  await w.request('monitor.getSnapshot')
+  await w.hooks.fire('agent.tool.before', { agent: 'claude', workspaceId: 'ws-alpha-feat', terminalId: 'term-alpha-feat',
+    tool: 'update_plan', input: { plan: [{ step: '只属于终端', status: 'pending' }] }, callId: 'exclusive' })
+  const snapshot = await w.request('monitor.getSnapshot')
+  assert.equal(snapshot.tasks.filter(t => t.title === '相同任务名称').length, 2)
+  assert.equal(snapshot.tasks.find(t => t.sessionId === 'independent')?.progress, null)
+  assert.equal(snapshot.tasks.find(t => t.terminalId === 'term-alpha-feat')?.progress?.currentStepTitle, '只属于终端')
+  await w.deactivate()
+})
+
+test('worker keeps attention counts live across completion and rejects stale or unsafe tracking requests', async () => {
+  const row = parseWorktreePsResult({ worktrees: [{ worktreeId: 'remote', agents: [
+    { orcaSessionId: 'sample', prompt: '目标', updatedAt: NOW }
+  ] }] }, { id: 'remote', name: 'host', isRemote: true }, NOW)[0]
+  let visible = true
+  setOrcaCliCollectorOverride({ collect: async () => emptyCliCollector({ agents: visible ? [row] : [] }).collect() })
+  const w = await mountWorker(main, { host: mockHost() })
+  const get = () => w.request('monitor.getSnapshot', { forceRefresh: true })
+  const v = (await get()).tasks[0].tracking!
+  const act = (action: 'join' | 'undo' | 'refresh' | 'complete') =>
+    w.request('monitor.track', { action, key: v.key, question: v.question })
+  assert.equal((await act('complete')).snapshot?.counts.idle, 0)
+  for (const state of ['working', 'blocked', 'waiting', 'idle'] as const) {
+    row.state = state
+    row.outcome = state === 'idle' ? 'failure' : null
+    const { counts, tasks } = await get()
+    assert.equal(tasks[0].tracking?.status, 'completed')
+    assert.equal(counts.agentAttention, state === 'working' ? 0 : 1)
+    assert.equal(counts.working, state === 'working' ? 1 : 0)
+  }
+  assert.ok((await act('undo')).ok)
+  assert.equal((await act('complete')).ok, false)
+  row.outcome = 'success'
+  await get()
+  assert.ok((await act('complete')).ok)
+  assert.ok((await act('join')).ok)
+  assert.equal((await act('refresh')).ok, false)
+  assert.equal((await w.request('monitor.setAI', { enabled: false })).snapshot?.aiEnabled, false)
+  visible = false
+  const offline = await get()
+  assert.equal(offline.counts.agentAttention, 0)
+  assert.equal(offline.counts.idle, 0)
+  assert.ok(offline.tasks[0].tracking?.unavailable)
+  await w.deactivate()
+  const result = await act('complete').catch(() => null)
+  assert.ok(result === null || result.ok === false)
+})
+
+test('damaged storage is reported without erasing it and a fresh worker can recover', async () => {
+  setOrcaCliCollectorOverride(emptyCliCollector())
+  const host = mockHost({ storage: { 'monitor.progress.v1': { tracked: [] } } })
+  const w = await mountWorker(main, { host })
+  assert.ok((await w.request('monitor.getSnapshot')).degraded.some(d => d.feature === 'storage'))
+  assert.deepEqual(host.data().storage['monitor.progress.v1'], { tracked: [] })
+  await w.deactivate()
+  const healthy = await mountWorker(main, { host: mockHost() })
+  assert.ok(!(await healthy.request('monitor.getSnapshot')).degraded.some(d => d.feature === 'storage'))
+  await healthy.deactivate()
+})

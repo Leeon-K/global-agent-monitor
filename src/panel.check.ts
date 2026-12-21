@@ -805,7 +805,60 @@ const emptySnapshot: MonitorSnapshot = {
   }
 }
 
+const preview: MonitorSnapshot = {
+  ...monitoringProgressSnapshot, botItems: [],
+  counts: { ...monitoringProgressSnapshot.counts, working: 1, needsAttention: 0, agentAttention: 0, botNeedsYou: 0, activeBotItems: 0 },
+  tasks: [
+    { ...monitoringProgressSnapshot.tasks[0], title: '全局总览 · 任务进度与人工收尾',
+      tracking: { key: 'local:monitor', question: '', status: 'tracked', manualPin: false } },
+    ...[
+      ['Roboserve Plugins Code Integration', '待定首批接入', '推理引擎已通过测试，待选择首批验证模型', 85],
+      ['推理引擎基线', '对照测试', '已采集首轮数据，待比较显存峰值', 65],
+      ['上线验收', '接口联调', '健康检查通过，待跑真实请求', 70],
+      ['训练数据核对', '准备数据', '已对齐样本格式，待确认划分', 30],
+      ['性能回归', '整理结果', '已复跑一轮，待汇总', 80]
+    ].map(([title, stage, summary, percent], index) => ({
+      ...monitoringProgressSnapshot.tasks[0], id: 'preview-' + index, sessionId: 'preview-' + index,
+      terminalHandle: null, terminalId: null, workspaceName: 'develop', hostId: 'env-h800', hostName: 'h800-lck',
+      isRemote: true, projectName: 'h800-develop', state: 'idle' as const, progress: null, title: String(title),
+      updatedAt: BASE_TIME - 1800000 * (index + 1),
+      tracking: { key: 'preview-' + index, status: 'tracked' as const, manualPin: false, question: '',
+        estimate: { stage: String(stage), summary: String(summary), percent: Number(percent) } }
+    }))
+  ]
+}
+
+function previewRequests(sample: MonitorSnapshot) {
+  return {
+    'monitor.getSnapshot': () => sample,
+    'monitor.setAI': ({ enabled }: { enabled: boolean }) => ({ ok: true, snapshot: { ...sample, aiEnabled: enabled } }),
+    'monitor.track': ({ key, action }: { key: string; action: string }) => ({
+      ok: true, snapshot: { ...sample, tasks: sample.tasks.map(t => t.tracking?.key !== key ? t : {
+        ...t, tracking: { ...t.tracking, status: action === 'complete' ? 'completed' as const : 'tracked' as const }
+      }) }
+    })
+  }
+}
+
+const previewDark: MonitorSnapshot = {
+  ...preview, counts: { ...preview.counts, working: 12, needsAttention: 10, agentAttention: 10 },
+  hosts: [...preview.hosts, ...Array.from({ length: 10 }, (_, index) => ({
+    ...preview.hosts[0], id: 'extra-' + index, name: 'extra-' + index, isLocal: false
+  }))],
+  tasks: [
+    ...Array.from({ length: 12 }, (_, index) => ({
+      ...preview.tasks[0], id: 'job-' + index, sessionId: 'job-' + index,
+      title: '运行任务 ' + (index + 1), stalled: index < 10,
+      tracking: { ...preview.tasks[0].tracking!, key: 'job-' + index }
+    })),
+    ...preview.tasks.slice(1).map((t, i) => i > 1 ? t : { ...t,
+      tracking: { ...t.tracking!, estimate: undefined, pending: i === 0, unavailable: i === 1 } })
+  ]
+}
+
 export default defineCheck({
+  progressPreview: { theme: 'light', requests: previewRequests(preview) },
+  progressNarrowDark: { theme: 'dark', requests: previewRequests(previewDark) },
   monitoringWithProgressAndRemote: {
     theme: 'dark',
     requests: {

@@ -45,6 +45,8 @@ import type {
   MonitorCounts,
   MonitorSnapshot,
   StepStatus,
+  TrackingView,
+  TrackingAction,
   TaskDetailEvent,
   TaskDetailPayload,
   ToolActivityItem
@@ -67,6 +69,8 @@ type FeedbackState = {
 
 const VALID_TABS = new Set<MonitorTab>(['monitoring', 'tasks', 'agents', 'tools', 'history'])
 
+const showRemainingAtom = atom(false)
+const undoAtom = atom<(TrackingView & { title: string }) | null>(null)
 const snapshotAtom = atom<MonitorSnapshot | null>('monitor.snapshot', null)
 const loadingAtom = atom<boolean>('monitor.loading', true)
 const errorAtom = atom<string | null>('monitor.error', null)
@@ -350,7 +354,7 @@ async function loadSnapshot(forceRefresh: boolean, signal?: AbortSignal): Promis
   try {
     const next = await plugin.request('monitor.getSnapshot', { forceRefresh }, { signal })
     if (signal?.aborted) return
-    set(snapshotAtom, next)
+    applySnapshot(next)
     set(loadingAtom, false)
   } catch (err: unknown) {
     if (signal?.aborted) return
@@ -429,6 +433,54 @@ function closeTaskDetail(): void {
   set(taskDetailLoadingAtom, false)
   set(taskDetailErrorAtom, null)
   set(feedbackAtom, null)
+}
+
+function applySnapshot(next: MonitorSnapshot) {
+  const undo = read(undoAtom)
+  if (undo && next.tasks.some(t => t.tracking?.key === undo.key && t.tracking.status !== 'completed')) {
+    set(undoAtom, null)
+  }
+  set(snapshotAtom, next)
+}
+
+async function track(target: TrackingView, action: TrackingAction, id: string, title = ''): Promise<void> {
+  if (read(busyActionIdAtom)) return
+  set(busyActionIdAtom, id)
+  set(feedbackAtom, null)
+  const fallback = action === 'refresh' ? '未能刷新总结，请稍后重试'
+    : action === 'undo' ? '未能撤销，请刷新重试' : '未能保存，请刷新后重试'
+  try {
+    const result = await plugin.request('monitor.track', { key: target.key, question: target.question, action })
+    if (result.snapshot) applySnapshot(result.snapshot)
+    if (!result.ok || !result.snapshot) {
+      set(feedbackAtom, { id, tone: 'warning', message: result.message || fallback })
+      return
+    }
+    if (action === 'complete' && !result.snapshot.tasks.some(t => t.tracking?.key === target.key &&
+        t.tracking.status === 'tracked')) set(undoAtom, { ...target, title: shortTitle(title, '会话') })
+    if (action === 'undo') set(undoAtom, null)
+    if (action === 'join') set(feedbackAtom, { id, tone: 'success', message: '已加入进行中' })
+  } catch {
+    set(feedbackAtom, { id, tone: 'warning', message: fallback })
+  } finally {
+    set(busyActionIdAtom, null)
+  }
+}
+
+async function setAI(enabled: boolean) {
+  if (read(busyActionIdAtom)) return
+  const id = 'monitor:ai'
+  set(busyActionIdAtom, id)
+  set(feedbackAtom, null)
+  try {
+    const result = await plugin.request('monitor.setAI', { enabled })
+    if (result.snapshot) applySnapshot(result.snapshot)
+    if (!result.ok) set(feedbackAtom, { id, tone: 'warning', message: result.message || '未能保存设置' })
+  } catch {
+    set(feedbackAtom, { id, tone: 'warning', message: '未能确认设置，请刷新' })
+  } finally {
+    set(busyActionIdAtom, null)
+  }
 }
 
 async function copyId(id: string, value: string): Promise<void> {
@@ -519,7 +571,7 @@ async function resumeSession(task: AgentTaskItem, actionId: string): Promise<voi
 async function clearToolActivities(): Promise<void> {
   try {
     const next = await plugin.request('monitor.clearToolActivities')
-    set(snapshotAtom, next)
+    applySnapshot(next)
     set(feedbackAtom, { tone: 'neutral', message: '已清空工具调用动态' })
   } catch (err: unknown) {
     set(feedbackAtom, {
@@ -536,7 +588,7 @@ export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
     plugin.on('monitor.snapshot', (next) => {
       if (ctx.signal.aborted) return
-      set(snapshotAtom, next)
+      applySnapshot(next)
       set(loadingAtom, false)
       set(errorAtom, null)
 
@@ -650,7 +702,13 @@ function AgentTaskCard(props: { task: AgentTaskItem; busyId: string | null; rowI
   const expanded = read(expandedAgentAtom) === id
   const history = task.state === 'history'
   const attention = needsAttention(task)
-  const danger = task.state === 'blocked' || task.outcome === 'failure'
+  const tracking = task.tracking
+  const tracked = tracking?.status === 'tracked'
+  const ai = tracked && !task.progress && task.state !== 'working' &&
+    Number.isFinite(tracking.estimate?.percent) ? tracking.estimate : null
+  const percent = ai ? Math.max(5, Math.min(95, Math.round(ai.percent))) : 0
+  const canComplete = task.state === 'idle' && !attention
+  const danger = task.state === 'blocked' || (task.state === 'idle' && task.outcome === 'failure')
   const detailId = id + ':actions'
   const botHistory = history && !task.isRemote && task.workspaceKind === 'folder' && task.botName && task.sessionId
   const progress = task.progress
@@ -659,15 +717,18 @@ function AgentTaskCard(props: { task: AgentTaskItem; busyId: string | null; rowI
     ? task.botName : project, task.workspaceName])
   const status = task.state === 'working' && task.stalled ? '静默较久'
     : task.state === 'idle' && task.outcome === 'failure' ? '上轮失败' : agentStateLabel(task.state)
-  const step = task.state === 'working' ? progress?.currentStepTitle : null
+  const step = progress?.currentStepTitle
+  const badge = tracking?.unavailable ? '暂不可达'
+    : tracking?.status === 'completed' && canComplete ? '已完成'
+    : tracked && task.state === 'idle' && !attention ? ai?.stage || '待继续' : status
   const tokens = formatTokens(task.totalTokens)
   const breakdown = formatToolBreakdown(task.toolBreakdown)
   return (
     <Box padding="xs" gap="xs" radius="sm" border={danger ? 'danger' : attention ? 'warning' : true}>
       <Row align="center" gap="xs">
-        <Badge tone={danger ? 'danger' : attention ? 'warning' : agentStateTone(task.state)}>{status}</Badge>
+        <Badge tone={tracking?.unavailable ? 'warning' : danger ? 'danger' : attention ? 'warning' : agentStateTone(task.state)}>{badge}</Badge>
         <Box grow shrink minWidth={0}>
-          <Text muted size="xs" truncate>{shortTitle(context)}</Text>
+          <Text muted size="xs" truncate>{tracked && tracking.manualPin ? '置顶 · ' : ''}{shortTitle(context)}</Text>
         </Box>
         <IconButton key={`${id}:detail`} icon={expanded ? 'collapse' : 'expand'} size="xs" variant="ghost"
           label={expanded ? '收起详情' : '查看详情'} onPress={() => {
@@ -676,15 +737,30 @@ function AgentTaskCard(props: { task: AgentTaskItem; busyId: string | null; rowI
           }} />
       </Row>
       <Text weight="medium" truncate>{shortTitle(task.title, '未命名会话')}</Text>
-      {step ? <Text size="xs" muted truncate>{shortTitle(step)}</Text> : null}
-      {progress && task.state === 'working' ? (
+      {progress ? (
         <Progress label={`${progress.completedCount}/${progress.totalCount} 步`} value={progress.percent} />
+      ) : ai ? (
+        <Progress label={`预估 ${percent}%`} value={percent} />
       ) : null}
+      {step ? <Text size="xs" muted truncate>{shortTitle(step)}</Text>
+        : ai ? <Text size="xs">{Array.from(ai.summary).slice(0, 36).join('')}</Text>
+        : tracked && !progress && (tracking.fallback || tracking.pending) ? <Text muted size="xs" truncate>{tracking.pending ? '正在总结进度…' : tracking.fallback}</Text>
+        : null}
       {!history ? (
-        <Row align="center" justify="between" gap="xs">
+        <Row align="center" justify="between" gap="xs" wrap>
           <RelativeTime at={task.updatedAt} format="short" muted />
-          <Button key={`${id}:focus`} size="xs" variant="ghost" disabled={busyId !== null}
-            onPress={() => void focusTask({ ...task, id })}>{focusLabel(task)}</Button>
+          <Row align="center" gap="sm">
+            {!tracking?.unavailable ? (
+              <Button key={`${id}:focus`} size="xs" variant="ghost" disabled={busyId !== null}
+                onPress={() => void focusTask({ ...task, id })}>{focusLabel(task)}</Button>
+            ) : null}
+            {tracking && (!tracked || canComplete) ? (
+              <Button key={`${id}:track`} size="xs" variant="outline" disabled={busyId !== null}
+                onPress={() => void track(tracking, tracked ? 'complete' : 'join', id, task.title)}>
+                {tracked ? '完成' : '加入进行中'}
+              </Button>
+            ) : null}
+          </Row>
         </Row>
       ) : null}
       <ActionFeedback id={id} />
@@ -694,6 +770,10 @@ function AgentTaskCard(props: { task: AgentTaskItem; busyId: string | null; rowI
           <Text size="sm">{task.title}</Text>
           <Text muted size="xs">{joinUniqueMetaParts([task.projectName, task.workspaceName, task.branch, task.pathShort])}</Text>
           <Text muted size="xs">{joinUniqueMetaParts([task.agent, task.messageCount ? `${task.messageCount} 条消息` : null, tokens])}</Text>
+          {tracked && !progress && !tracking.unavailable && task.state !== 'working' && read(snapshotAtom)?.aiEnabled !== false ? (
+            <Button key={id + ':refresh'} size="xs" variant="ghost" disabled={busyId !== null || tracking.pending}
+              onPress={() => void track(tracking, 'refresh', id)}>刷新总结</Button>
+          ) : null}
           {task.lastAsked ? <Text size="xs">{`最近提问：${task.lastAsked}`}</Text> : null}
           {task.lastSaid ? <Text size="xs">{`最新回复：${task.lastSaid}`}</Text> : null}
           {breakdown ? <Text muted size="xs">{`本轮工具：${breakdown}`}</Text> : null}
@@ -1824,11 +1904,14 @@ function MonitoringDashboard(props: {
     query
   })
 
+  const continuing = allRecentAgents.filter(t => t.tracking?.status === 'tracked' && t.state === 'idle' && !needsAttention(t))
+    .sort((a, b) => Number(b.tracking?.manualPin) - Number(a.tracking?.manualPin) || b.updatedAt - a.updatedAt)
+  const showAll = read(showRemainingAtom) || hasFilter
   const hasNeedsYou = attentionAgents.length > 0 || needsYouItems.length > 0
   const browsing = read(browsingAtom) || hasFilter
   const hasAnyContent =
     hasNeedsYou ||
-    workingAgents.length > 0 ||
+    workingAgents.length > 0 || continuing.length > 0 ||
     activeBotItems.length > 0 ||
     activeHostGroups.length > 0
 
@@ -1859,7 +1942,7 @@ function MonitoringDashboard(props: {
 
   return (
     <Stack gap="sm">
-      {!hasNeedsYou && !workingAgents.length && !activeBotItems.length && !hasFilter ? (
+      {!hasNeedsYou && !workingAgents.length && !continuing.length && !activeBotItems.length && !hasFilter ? (
         <Text muted size="sm">当前没有运行中或需关注的任务</Text>
       ) : null}
       {hasNeedsYou ? (
@@ -1898,9 +1981,27 @@ function MonitoringDashboard(props: {
         </Stack>
       ) : null}
 
+      {continuing.length ? (
+        <Stack gap="xs">
+          <Row justify="between" align="center">
+            <Text weight="semibold" size="sm">待你继续</Text>
+            <Badge tone="neutral">{continuing.length}</Badge>
+          </Row>
+          {(showAll ? continuing : continuing.slice(0, 4)).map(task => (
+            <AgentTaskCard key={`mon-next:${task.id}`} task={task} busyId={busyId} />
+          ))}
+          {continuing.length > 4 && !hasFilter ? (
+            <Button key="monitor:remaining" size="xs" variant="ghost" icon={showAll ? 'collapse' : 'expand'}
+              onPress={() => set(showRemainingAtom, !showAll)}>
+              {showAll ? '收起其余任务' : `展开其余 ${continuing.length - 4} 项`}
+            </Button>
+          ) : null}
+        </Stack>
+      ) : null}
+
       {activeBotItems.length > 0 ? (
         <Collapsible key="monitor:followups" title={`跟进中的任务 · ${activeBotItems.length}`}
-          open={hasFilter || (read(followupsAtom) ?? (!hasNeedsYou && workingAgents.length === 0))}
+          open={hasFilter || (read(followupsAtom) ?? (!hasNeedsYou && workingAgents.length === 0 && !continuing.length))}
           onChange={open => set(followupsAtom, open)}>
           <Stack gap="xs">
             {activeBotItems.map((item) => (
@@ -2329,6 +2430,9 @@ export default function GlobalAgentMonitorPanel() {
           task.lastSaid,
           task.latestTool?.tool,
           task.latestTool?.inputSummary,
+          task.tracking?.estimate?.summary,
+          task.tracking?.estimate?.stage,
+          task.tracking?.fallback,
           task.progress?.currentStepTitle
         ],
         query
@@ -2361,8 +2465,9 @@ export default function GlobalAgentMonitorPanel() {
     })
   }
 
-  const attentionAgents = filterTasks(needsAttention)
-  const workingAgents = filterTasks((t) => t.state === 'working' && !needsAttention(t))
+  const undo = read(undoAtom)
+  const attentionAgents = filterTasks(t => !t.tracking?.unavailable && needsAttention(t))
+  const workingAgents = filterTasks((t) => !t.tracking?.unavailable && t.state === 'working' && !needsAttention(t))
   const activeHostAgents = filterTasks((t) => t.state !== 'history')
   const historyAgents = filterTasks((t) => t.state === 'history')
 
@@ -2406,6 +2511,17 @@ export default function GlobalAgentMonitorPanel() {
             variant="ghost" disabled={loading} onPress={() => void loadSnapshot(true)} />
         </Row>
       </Row>
+      {undo ? (
+        <Row align="center" gap="xs">
+          <Box grow shrink minWidth={0}>
+            <Text size="xs" tone="success" truncate>已标为完成 · {undo.title}</Text>
+          </Box>
+          <Button key="monitor:undo" size="xs" variant="ghost" disabled={busyId !== null}
+            onPress={() => void track(undo, 'undo', 'monitor:undo')}>撤销</Button>
+          <IconButton icon="close" size="xs" variant="ghost" label="关闭提示" onPress={() => set(undoAtom, null)} />
+        </Row>
+      ) : null}
+      {undo ? <ActionFeedback id="monitor:undo" /> : null}
       {read(hostDetailsAtom) ? (
         <Stack gap="xs">
           {hosts.map((h) => (
@@ -2572,12 +2688,20 @@ export default function GlobalAgentMonitorPanel() {
 
         <Tab value="tools" label="工具">
           {activeTab === 'tools' ? (
-            <ToolActivityList
-              items={snapshot?.toolActivities ?? []}
-              query={query}
-              projectFilter={effectiveProjectFilter}
-              busyId={busyId}
-            />
+            <Stack gap="sm">
+              <Box padding="xs" gap="xs" border radius="sm">
+                <Switch key="monitor:ai" label="AI 进度总结 · Gemini 4 Neon" checked={snapshot?.aiEnabled ?? true}
+                  disabled={!snapshot || busyId !== null} onChange={value => void setAI(value)} />
+                <Text muted size="xs">启用后读取本机 Claude 中转配置，将跟踪对话的脱敏问答片段发送到 api.ai-infer.com。关闭后仅用本地数据。</Text>
+                <ActionFeedback id="monitor:ai" />
+              </Box>
+              <ToolActivityList
+                items={snapshot?.toolActivities ?? []}
+                query={query}
+                projectFilter={effectiveProjectFilter}
+                busyId={busyId}
+              />
+            </Stack>
           ) : null}
         </Tab>
 

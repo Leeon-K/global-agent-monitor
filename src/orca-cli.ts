@@ -1,4 +1,7 @@
 import { navigateDesktop, type DesktopTarget, type JumpResult } from './desktop'
+import { parseProgressFromToolCall } from './progress-parser'
+import type { JsonValue } from 'orca/worker'
+import { digest } from './summary'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import type {
@@ -43,7 +46,7 @@ export interface CliExecResult {
 export type CliExecutor = (
   bin: string,
   args: readonly string[],
-  options: { timeoutMs: number }
+  options: { timeoutMs: number; signal?: AbortSignal }
 ) => Promise<CliExecResult>
 
 export interface CliRepoEntry {
@@ -84,6 +87,10 @@ export interface CliAgentEntry {
   startedAt: number | null
   updatedAt: number
   unread: boolean
+  syntheticTime?: boolean
+  questionHash?: string
+  replyHash?: string
+  nativeProgress?: import('./protocol').TaskProgress
   lastAsked: string | null
   lastSaid: string | null
   toolName: string | null
@@ -139,6 +146,7 @@ export interface CliCollectResult {
 
 export interface OrcaCliCollector {
   collect(): Promise<CliCollectResult>
+  readRecent?(hostId: string, session: string, signal: AbortSignal): Promise<unknown[]>
   showBotItem?(id: string | number, options?: { timeoutMs?: number }): Promise<BotItemShowResult>
   navigateDesktop?(target: DesktopTarget): Promise<JumpResult>
   resolveSession?(session: string): Promise<string | null>
@@ -185,6 +193,7 @@ export const defaultCliExecutor: CliExecutor = (bin, args, options) => {
         args,
         {
           timeout: options.timeoutMs,
+          signal: options.signal,
           maxBuffer: MAX_CLI_BUFFER_BYTES,
           encoding: 'utf8'
         },
@@ -788,11 +797,10 @@ export function parseWorktreePsResult(
       const conversationName = asString(agentObj.conversationName)
       const activityTitle = asString(activity?.title)
 
-      const lastAsked = extractTextSummary(agentObj.lastAsked ?? agentObj.prompt, 140)
-      const lastSaid = extractTextSummary(
-        agentObj.lastSaid ?? agentObj.lastAssistantMessage,
-        160
-      )
+      const prompt = agentObj.lastAsked ?? agentObj.prompt
+      const reply = agentObj.lastSaid ?? agentObj.lastAssistantMessage
+      const lastAsked = extractTextSummary(prompt, 140)
+      const lastSaid = extractTextSummary(reply, 160)
 
       const usableConversationName =
         conversationName && conversationName !== botName ? conversationName : null
@@ -807,12 +815,12 @@ export function parseWorktreePsResult(
 
       const startedAt =
         asNumber(agentObj.stateStartedAt) ?? asNumber(mainAgent?.stateStartedAt) ?? wtLastActivityAt
-      const updatedAt =
+      const activityAt =
         asNumber(agentObj.updatedAt) ??
         asNumber(activity?.sortAt) ??
         startedAt ??
-        wtLastActivityAt ??
-        now
+        wtLastActivityAt
+      const updatedAt = activityAt ?? now
 
       const unread = Boolean(
         activity?.unread === true ||
@@ -821,6 +829,13 @@ export function parseWorktreePsResult(
       )
 
       const toolName = asString(agentObj.toolName)
+      const plan = asRecord(agentObj.progress) ?? agentObj
+      const nativeProgress = parseProgressFromToolCall({
+        tool: 'update_plan', phase: 'after', now: updatedAt,
+        input: { plan: (plan.plan ?? plan.todos ?? plan.steps ?? null) as JsonValue }
+      }) ?? (toolName ? parseProgressFromToolCall({
+        tool: toolName, phase: 'after', now: updatedAt, input: agentObj.toolInput as JsonValue
+      }) : null)
       const toolInputSummary = toolName ? extractToolInputSummary(agentObj.toolInput) : null
 
       const keyPart = orcaSessionId ?? terminalId ?? paneKey ?? `${worktreeId ?? workspaceName}:${index}`
@@ -862,6 +877,10 @@ export function parseWorktreePsResult(
         startedAt,
         updatedAt,
         unread,
+        syntheticTime: activityAt === null,
+        nativeProgress: nativeProgress ?? undefined,
+        questionHash: lastAsked ? digest(extractTextSummary(prompt, 8192) ?? lastAsked) : undefined,
+        replyHash: lastSaid ? digest(extractTextSummary(reply, 8192) ?? lastSaid) : undefined,
         lastAsked,
         lastSaid,
         toolName,
@@ -933,6 +952,19 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
   }
 
   return {
+    async readRecent(hostId, session, signal) {
+      signal.throwIfAborted()
+      const raw = await executor(resolveBin(), [
+        'agent', 'read', 'orca_session_id:' + session, '--limit', '10', '--environment', hostId, '--json'
+      ], { timeoutMs: 5000, signal })
+      const parsed = parseOrcaJsonEnvelope(raw.stdout)
+      const data = parsed?.result
+      if (!parsed?.ok || raw.exitCode !== 0 || raw.timedOut || !data ||
+          normalizeSessionId(asString(data.orcaSessionId)) !== session || !Array.isArray(data.entries)) {
+        throw Error('history unavailable')
+      }
+      return data.entries.slice(-10)
+    },
     navigateDesktop: target => navigateDesktop(target, localCommand, async () => {
       // The monitor is cached. Re-check the issuing host and the exact title/ID pair
       // before clicking anything, even if the sidebar still shows an offline project.

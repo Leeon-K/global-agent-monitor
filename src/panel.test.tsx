@@ -1256,3 +1256,159 @@ test('a follow-up without a source keeps its detail body and disappears when clo
     assert.equal(view.find({ text: item.title }), null)
   }
 })
+
+test('continuing tasks show four, pin first, expand, focus, complete, undo and manually rejoin', async () => {
+  const snapshot = sampleFullStackSnapshot()
+  const row = snapshot.tasks.find(t => t.id === 'cli:env-h800:sess-remote')!
+  snapshot.botItems = []
+  snapshot.tasks = Array.from({ length: 6 }, (_, i) => ({
+    ...row, id: 'next-' + i, sessionId: 'chat-' + i, title: '继续会话' + i, progress: null,
+    state: 'idle', outcome: 'success', stalled: false, updatedAt: NOW - i * 1000,
+    tracking: { key: 'env:chat-' + i, question: 'q', status: 'tracked', manualPin: i === 5,
+      estimate: { percent: 55, stage: '联调', summary: '接口已接入，待验证' + i } }
+  }))
+  const actions: string[] = []
+  view = await mount(panel, { host: mockHost({ requests: {
+    'monitor.getSnapshot': () => snapshot,
+    'monitor.focusTask': input => {
+      actions.push('focus:' + input.sessionId)
+      return { ok: true, workspaceOpened: true, terminalFocused: false, message: '已跳转到对话' }
+    },
+    'monitor.track': input => {
+      assert.equal(input.key, 'env:chat-0')
+      assert.equal(input.question, 'q')
+      actions.push(input.action)
+      snapshot.tasks = snapshot.tasks.map(t => t.tracking?.key === input.key
+        ? { ...t, tracking: { ...t.tracking, status: input.action === 'complete' ? 'completed' : 'tracked' } } : t)
+      return { ok: true, snapshot: { ...snapshot } }
+    }
+  } }) })
+  assert.ok(view.find({ text: '待你继续' }))
+  assert.ok(view.find({ text: '展开其余 2 项' }))
+  assert.equal(view.findAll({ type: 'Progress', label: '预估 55%' }).length, 4)
+  assert.ok(view.find({ text: '接口已接入，待验证5' }))
+  assert.ok(view.find({ text: '继续会话2' }))
+  assert.equal(view.find({ text: '继续会话3' }), null)
+  await view.press({ testId: 'monitor:remaining' })
+  assert.ok(view.find({ text: '继续会话4' }))
+  await view.press({ testId: 'monitor:remaining' })
+  assert.equal(view.find({ text: '继续会话4' }), null)
+  await view.press({ testId: 'monitor:filter' })
+  await view.type({ label: '搜索任务' }, '联调')
+  assert.ok(view.find({ text: '继续会话4' }))
+  assert.equal(view.find({ testId: 'monitor:remaining' }), null)
+  await view.type({ label: '搜索任务' }, '待验证4', { replace: true })
+  assert.ok(view.find({ text: '继续会话4' }))
+  assert.equal(view.find({ text: '继续会话5' }), null)
+  await view.press({ testId: 'monitor:filter' })
+  await view.press({ testId: 'next-0:focus' })
+  await view.press({ testId: 'next-0:detail' })
+  await view.press({ testId: 'next-0:refresh' })
+  await view.press({ testId: 'next-0:track' })
+  assert.equal(view.find({ text: '继续会话0' }), null)
+  await view.press({ testId: 'monitor:undo' })
+  assert.ok(view.find({ text: '继续会话0' }))
+  await view.press({ testId: 'next-0:track' })
+  await view.press({ testId: 'monitor:browse' })
+  await view.press({ text: '加入进行中', type: 'Button' })
+  assert.deepEqual(actions, ['focus:chat-0', 'refresh', 'complete', 'undo', 'complete', 'join'])
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+})
+
+test('idle native steps take priority over estimates, with quiet fallback during outages', async () => {
+  const snapshot = sampleFullStackSnapshot()
+  const row = snapshot.tasks.find(t => t.progress?.steps.length)!
+  snapshot.botItems = []
+  snapshot.tasks = [{ ...row, state: 'idle', outcome: 'success',
+    tracking: { key: 'local:a', question: '', status: 'tracked', manualPin: false,
+      estimate: { percent: 15, stage: '联调', summary: '旧预估' } } },
+    { ...row, id: 'b', state: 'idle', progress: null, outcome: 'success',
+      tracking: { key: 'local:b', question: '', status: 'tracked', manualPin: false, fallback: '等待重新连接', unavailable: true } }]
+  view = await mount(panel, { host: mockHost({ requests: { 'monitor.getSnapshot': () => snapshot } }) })
+  assert.ok(view.find({ type: 'Progress', label: '3/5 步' }))
+  assert.equal(view.find({ text: '旧预估' }), null)
+  assert.ok(view.find({ text: '等待重新连接' }))
+  assert.equal(view.find({ testId: 'b:focus' }), null)
+  assert.ok(view.find({ text: '暂不可达' }))
+  await view.press({ testId: 'b:detail' })
+  assert.equal(view.find({ testId: 'b:refresh' }), null)
+  assert.equal(view.find({ testId: 'b:track' })?.text, '完成')
+  await view.press({ testId: 'monitor:filter' })
+  await view.type({ label: '搜索任务' }, '等待重新连接')
+  assert.ok(view.find({ testId: 'b:track' }))
+})
+
+test('structured failures, retries, estimate push and undo lifecycle keep feedback beside the right card', async () => {
+  const snapshot = sampleFullStackSnapshot()
+  const t = snapshot.tasks.find(t => t.state === 'idle')!
+  snapshot.botItems = []
+  snapshot.tasks = [t]
+  t.tracking = { status: 'tracked', key: 'sample', question: 'q', manualPin: false, pending: true }
+  let calls = 0
+  view = await mount(panel, { host: mockHost({ requests: {
+    'monitor.getSnapshot': () => snapshot,
+    'monitor.track': input => {
+      assert.equal(input.key, 'sample')
+      assert.equal(input.question, 'q')
+      if (++calls === 1) throw Error('internal')
+      if (calls === 2) return { ok: false, message: '总结服务暂不可用' }
+      return { ok: true, snapshot: { ...snapshot, tasks: [] } }
+    }
+  } }) })
+  const press = (action: string) => view!.press({ testId: t.id + ':' + action })
+  assert.ok(view.find({ text: '正在总结进度…' }))
+  await press('detail')
+  assert.equal(view.find({ testId: t.id + ':refresh' })?.disabled, true)
+  t.tracking = { ...t.tracking, pending: false, estimate: { stage: '联调', summary: '待验证', percent: 110 } }
+  await view.post('monitor.snapshot', { ...snapshot })
+  assert.equal(view.find({ label: '预估 95%' })?.props.value, 95)
+  await press('refresh')
+  assert.ok(view.find({ text: '未能刷新总结，请稍后重试' }))
+  assert.equal(view.find({ testId: t.id + ':refresh' })?.disabled, false)
+  await press('refresh')
+  assert.ok(view.find({ text: '总结服务暂不可用' }))
+  assert.equal(view.find({ testId: 'monitor:undo' }), null)
+  await press('track')
+  assert.ok(view.find({ text: /已标为完成 · B300/ }))
+  await view.post('monitor.snapshot', { ...snapshot })
+  await view.post('monitor.snapshot', { ...snapshot, tasks: [] })
+  assert.equal(view.find({ testId: 'monitor:undo' }), null)
+  await view.post('monitor.snapshot', { ...snapshot })
+  await press('track')
+  await view.press({ label: '关闭提示' })
+  assert.equal(view.find({ testId: 'monitor:undo' }), null)
+})
+
+test('active states outrank old completion badges and never offer one-click completion', async () => {
+  const snapshot = sampleFullStackSnapshot()
+  snapshot.botItems = []
+  snapshot.tasks = (['working', 'blocked', 'waiting', 'idle'] as const).map((state, i) => ({
+    ...snapshot.tasks[0], id: 'alert-' + i, title: '状态' + i, state, progress: null, stalled: false,
+    outcome: state === 'idle' ? 'failure' : null,
+    tracking: { key: 'k' + i, status: 'tracked', manualPin: false, question: '',
+      estimate: i === 0 ? { percent: 66, stage: '旧', summary: '上轮摘要' } : undefined }
+  }))
+  view = await mount(panel, { host: mockHost({ requests: { 'monitor.getSnapshot': () => snapshot } }) })
+  for (const t of snapshot.tasks) assert.equal(view.find({ testId: t.id + ':track' }), null)
+  assert.equal(view.find({ text: '上轮摘要' }), null)
+  await view.post('monitor.snapshot', { ...snapshot, tasks: snapshot.tasks.map(t => ({
+    ...t, tracking: { ...t.tracking!, status: 'completed' }
+  })) })
+  for (const t of snapshot.tasks) assert.ok(view.find({ text: t.title }))
+  assert.equal(view.find({ text: '已完成' }), null)
+  assert.ok(view.find({ text: '待审批' }))
+})
+
+test('tool tab discloses the relay and allows disabling AI', async () => {
+  const snapshot = sampleFullStackSnapshot()
+  view = await mount(panel, { host: mockHost({ requests: {
+    'monitor.getSnapshot': () => snapshot,
+    'monitor.setAI': ({ enabled }) => ({ ok: true, snapshot: { ...snapshot, aiEnabled: enabled } })
+  } }) })
+  await view.select({ label: '状态视图' }, 'tools')
+  assert.ok(view.find({ text: /api\.ai-infer\.com/ }))
+  await view.toggle({ testId: 'monitor:ai' })
+  assert.equal(view.valueOf({ testId: 'monitor:ai' }), false)
+  assert.deepEqual(view.errors, [])
+})
