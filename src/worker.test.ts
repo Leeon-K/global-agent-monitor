@@ -6,6 +6,7 @@ import {
   type OrcaCliCollector
 } from './orca-cli'
 import * as main from './worker'
+import type { BotItem } from './protocol'
 
 const NOW = Date.now()
 
@@ -1682,5 +1683,66 @@ test('workspace opened:false, permission errors, invalid clipboard values and CL
   const terminal = await worker.request('monitor.focusTask', { terminalId: 'term_abc' })
   assert.match(terminal.message ?? '', /已关闭/)
   assert.equal((await worker.request('monitor.copyId', { value: null as unknown as string })).ok, false)
+  await worker.deactivate()
+})
+
+test('list transitions retire stale active details, including late responses and equal timestamps', async () => {
+  const original: BotItem = {
+    uid: 'follow-up', number: 108, botId: 'owner', botName: 'Leeonn', title: '发版',
+    chatId: 'source', chatTitle: '来源', status: 'in_progress', question: null, waitReason: null,
+    doneMeans: null, dispatchCount: 0, activeDispatchCount: 0, links: [],
+    createdAt: NOW - 1000, updatedAt: NOW, closedAt: null
+  }
+  let current = original
+  let hold: Promise<void> | undefined
+  let release!: () => void
+  let started!: () => void
+  const showing = new Promise<void>(resolve => { started = resolve })
+  const collector = emptyCliCollector()
+  setOrcaCliCollectorOverride({
+    async collect() { return { ...await collector.collect(), botItems: [current] } },
+    async showBotItem() {
+      if (hold) {
+        started()
+        await hold
+      }
+      return { ok: true, detail: {
+        item: original, fullDescription: '进行中的旧描述', fullDoneMeans: null, fullQuestion: null,
+        fullWaitReason: null, fullCloseNote: null, questionOptions: [], events: []
+      } }
+    }
+  })
+  const worker = await mountWorker(main, { host: createMultiProjectHost() })
+  const refresh = () => worker.request('monitor.getSnapshot', { forceRefresh: true })
+  const ref = { uid: original.uid, number: original.number, botName: original.botName }
+  assert.equal((await refresh()).counts.activeBotItems, 1)
+  assert.equal((await worker.request('monitor.getTaskDetail', ref)).fromCache, true)
+  hold = new Promise<void>(resolve => { release = resolve })
+  const pending = worker.request('monitor.getTaskDetail', { ...ref, forceRefresh: true })
+  await showing
+  current = { ...original, status: 'done', closedAt: NOW }
+  const done = await refresh()
+  release()
+  hold = undefined
+  assert.equal(done.counts.activeBotItems, 0)
+  assert.equal(done.botItems[0].status, 'done')
+  const detail = await pending
+  assert.equal(detail.item.status, 'done')
+  assert.equal(detail.fullDescription, null)
+  assert.equal((await worker.request('monitor.getSnapshot')).counts.activeBotItems, 0)
+  current = original
+  assert.equal((await refresh()).counts.activeBotItems, 1)
+  assert.equal((await worker.request('monitor.getTaskDetail', ref)).fromCache, true)
+  for (const status of ['cancelled', 'waiting', 'needs_you', 'in_progress'] as const) {
+    current = { ...original, status, updatedAt: NOW + 1000 }
+    const snapshot = await refresh()
+    assert.equal(snapshot.botItems[0].status, status)
+    assert.equal(snapshot.counts.activeBotItems, status === 'in_progress' || status === 'waiting' ? 1 : 0)
+    assert.equal(snapshot.counts.botNeedsYou, status === 'needs_you' ? 1 : 0)
+    const latest = await worker.request('monitor.getTaskDetail', ref)
+    assert.equal(latest.item.status, status)
+    assert.equal(latest.item.updatedAt, current.updatedAt)
+    assert.equal(latest.fromCache, false)
+  }
   await worker.deactivate()
 })

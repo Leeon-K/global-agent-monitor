@@ -11,6 +11,8 @@ import {
   IconButton,
   Input,
   Link,
+  List,
+  ListItem,
   plugin,
   Progress,
   read,
@@ -320,14 +322,22 @@ function resolveBotProgress(item: BotItem): BotItemProgress {
   )
 }
 
-function resolveBotChatHandle(item: BotItem): string | null {
-  if (item.chatHandle) return item.chatHandle
-  if (item.chatId) {
-    return item.chatId.startsWith('orca_session_id:')
-      ? item.chatId
-      : `orca_session_id:${item.chatId}`
-  }
-  return null
+function sourceChatId(item: BotItem): string {
+  return stripSessionPrefix(item.chatId?.trim() || item.chatHandle || '').trim()
+}
+
+function chatActionIdFor(item: BotItem): string {
+  return `bot-chat:${item.uid}`
+}
+
+function jumpToSource(item: BotItem, reopen = false): void {
+  const sessionId = sourceChatId(item)
+  if (!sessionId) return
+  void focusTask({
+    id: chatActionIdFor(item), workspaceId: null, terminalId: null,
+    sourceBot: item.botName, sessionId, reopen,
+    workspaceName: item.botName, isRemote: false
+  })
 }
 
 function isHttpUrl(raw: string | null | undefined): raw is string {
@@ -574,7 +584,8 @@ function shortTitle(raw: string, fallback = ''): string {
 }
 
 function BotItemCard(props: { item: BotItem; keyPrefix: string; busyId: string | null }) {
-  const { item, keyPrefix } = props
+  const { item, keyPrefix, busyId } = props
+  const chatId = sourceChatId(item)
   const progress = resolveBotProgress(item)
   const next = item.question || item.waitReason || progress.currentStepTitle
   return (
@@ -584,15 +595,25 @@ function BotItemCard(props: { item: BotItem; keyPrefix: string; busyId: string |
           <Badge tone={botStatusTone(item.status)}>{botStatusLabel(item.status)}</Badge>
           <Text muted size="xs" truncate>{item.botName}</Text>
         </Row>
-        <Button key={`${keyPrefix}:${item.uid}:detail`} size="xs" variant="ghost"
-          onPress={() => openTaskDetail(item)}>详情</Button>
+        {chatId ? (
+          <Button key={`${keyPrefix}:${item.uid}:chat`} size="xs" variant="ghost"
+            disabled={busyId !== null} tooltip="打开来源 Bot 的对话"
+            onPress={() => jumpToSource(item)}>跳转对话</Button>
+        ) : null}
       </Row>
-      <Text weight="medium" truncate>{shortTitle(item.title, '未命名任务')}</Text>
-      {next && shortTitle(next) ? <Text size="xs" muted={!item.question}
-        tone={item.question ? 'warning' : 'neutral'} truncate>{shortTitle(next)}</Text> : null}
-      {progress.mode === 'steps' && progress.percent !== null ? (
-        <Progress label={`${progress.completedCount}/${progress.totalCount} 步`} value={progress.percent} />
-      ) : null}
+      <List>
+        <ListItem key={`${keyPrefix}:${item.uid}:detail`} onPress={() => openTaskDetail(item)}>
+          <Stack gap="xs">
+            <Text weight="medium" truncate>{shortTitle(item.title, '未命名任务')}</Text>
+            {next && shortTitle(next) ? <Text size="xs" muted={!item.question}
+              tone={item.question ? 'warning' : 'neutral'} truncate>{shortTitle(next)}</Text> : null}
+            {progress.mode === 'steps' && progress.percent !== null ? (
+              <Progress label={`${progress.completedCount}/${progress.totalCount} 步`} value={progress.percent} />
+            ) : null}
+          </Stack>
+        </ListItem>
+      </List>
+      <ActionFeedback id={chatActionIdFor(item)} />
     </Box>
   )
 }
@@ -919,9 +940,8 @@ function TaskDetailView(props: {
   }
 
   const progress = resolveBotProgress(item)
-  const chatHandle = resolveBotChatHandle(item)
-  const chatId = stripSessionPrefix(item.chatId || chatHandle || '')
-  const chatActionId = `detail-chat:${item.uid}`
+  const chatId = sourceChatId(item)
+  const chatActionId = chatActionIdFor(item)
   const wsActionId = `detail-ws:${item.uid}`
   const hasWorkspaceTarget = Boolean(item.workspaceId || item.workspaceIsRemote)
   const workspaceDisplay = item.workspaceName || item.botName
@@ -1031,7 +1051,7 @@ function TaskDetailView(props: {
                 打开工作区
               </Button>
             ) : null}
-            {chatHandle ? (
+            {chatId ? (
               <Button
                 key="detail:jump-chat"
                 size="xs"
@@ -1040,11 +1060,7 @@ function TaskDetailView(props: {
                 icon="open-external"
                 disabled={busyId !== null}
                 tooltip="打开来源 Bot 的对话"
-                onPress={() => void focusTask({
-                  id: chatActionId, workspaceId: null, terminalId: null,
-                  sourceBot: item.botName, sessionId: chatId, reopen: read(reopenAtom) === chatActionId,
-                  workspaceName: item.botName, isRemote: false
-                })}
+                onPress={() => jumpToSource(item, read(reopenAtom) === chatActionId)}
               >
                 {read(reopenAtom) === chatActionId ? '重新打开对话' : '跳转对话'}
               </Button>
@@ -1053,7 +1069,7 @@ function TaskDetailView(props: {
         </Row>
         <ActionFeedback id={wsActionId} />
         <ActionFeedback id={chatActionId} />
-        {chatHandle ? <SessionId actionId={chatActionId} value={chatId} /> : null}
+        {chatId ? <SessionId actionId={chatActionId} value={chatId} /> : null}
 
         {progress.mode === 'cancelled' ? (
           <Callout tone="neutral" icon="info" title="任务已取消">

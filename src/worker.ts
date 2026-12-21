@@ -497,17 +497,20 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  // The list owns lifecycle state. A detail from a previous revision must not
+  // resurrect a closed task, even if it is within the normal prefetch TTL.
+  const matchesList = (item: BotItem, detail: BotItemShowDetail): boolean =>
+    item.uid === detail.item.uid && item.status === detail.item.status &&
+    item.updatedAt <= detail.item.updatedAt
+
   const getCachedDetailForItem = (item: BotItem): CachedTaskDetail | null => {
-    const byUid = taskDetailCache.get(`uid:${item.uid}`)
-    if (byUid) return byUid
-    if (item.number !== null) {
-      const byNum = taskDetailCache.get(`num:${item.number}`)
-      if (byNum) return byNum
-    }
-    return null
+    const cached = taskDetailCache.get(`uid:${item.uid}`)
+    return cached && matchesList(item, cached.detail) ? cached : null
   }
 
   const storeTaskDetailCache = (detail: BotItemShowDetail, fetchedAt: number): void => {
+    const current = cliBotItems.find(item => item.uid === detail.item.uid)
+    if (current && !matchesList(current, detail)) return
     const entry: CachedTaskDetail = { detail, fetchedAt }
     taskDetailCache.set(`uid:${detail.item.uid}`, entry)
     if (detail.item.number !== null) {
@@ -563,6 +566,11 @@ export default function activate(orca: OrcaWorkerApi): void {
           cliAgents = result.agents.map(row => ({ ...row, hostId: hostKey(row.hostId) }))
           cliRepos = (result.repos ?? []).map(repo => ({ ...repo, hostId: hostKey(repo.hostId) }))
           cliBotItems = result.botItems
+          const byUid = new Map(cliBotItems.map(item => [item.uid, item]))
+          for (const [key, cached] of taskDetailCache) {
+            const item = byUid.get(cached.detail.item.uid)
+            if (!item || !matchesList(item, cached.detail)) taskDetailCache.delete(key)
+          }
           cliBotWorks = result.botWorks ?? []
           cliHosts = result.hosts.map(host => ({ ...host, id: hostKey(host.id) }))
           await prefetchActiveBotItemDetails(cliBotItems)
@@ -683,14 +691,15 @@ export default function activate(orca: OrcaWorkerApi): void {
   } => {
     const baseItem: BotItem = detail
       ? {
-          ...rawItem,
           ...detail.item,
-          botName: detail.item.botName || rawItem.botName,
-          botId: detail.item.botId ?? rawItem.botId,
-          chatId: detail.item.chatId ?? rawItem.chatId,
-          chatKind: detail.item.chatKind ?? rawItem.chatKind,
-          chatHandle: detail.item.chatHandle ?? rawItem.chatHandle,
-          chatTitle: detail.item.chatTitle ?? rawItem.chatTitle
+          ...rawItem,
+          botName: rawItem.botName || detail.item.botName,
+          botId: rawItem.botId ?? detail.item.botId,
+          chatId: rawItem.chatId ?? detail.item.chatId,
+          chatKind: rawItem.chatKind ?? detail.item.chatKind,
+          chatHandle: rawItem.chatHandle ?? detail.item.chatHandle,
+          chatTitle: rawItem.chatTitle ?? detail.item.chatTitle,
+          links: detail.item.links.length ? detail.item.links : rawItem.links
         }
       : rawItem
 
@@ -2834,12 +2843,13 @@ export default function activate(orca: OrcaWorkerApi): void {
               activeDetail = res.detail
               fetchedAt = Date.now()
               fromCache = false
-              storeTaskDetailCache(res.detail, fetchedAt)
-              // Keep cliBotItems in sync with freshly fetched item
-              const idx = cliBotItems.findIndex((b) => b.uid === res.detail!.item.uid)
-              if (idx >= 0) {
+              // A concurrent list refresh may have completed while show was in flight.
+              // Only an explicitly newer response can advance the same list revision.
+              const idx = cliBotItems.findIndex(b => b.uid === res.detail!.item.uid)
+              if (idx >= 0 && cliBotItems[idx] === existingItem && res.detail.item.updatedAt > existingItem.updatedAt) {
                 cliBotItems[idx] = res.detail.item
               }
+              storeTaskDetailCache(res.detail, fetchedAt)
             } else if (res.error) {
               fetchError = res.error
             }
@@ -2851,8 +2861,14 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       }
 
+      const latest = cliBotItems.find(b => b.uid === (existingItem?.uid ?? input.uid ?? activeDetail?.item.uid))
+      if (latest && activeDetail && !matchesList(latest, activeDetail)) {
+        activeDetail = null
+        fromCache = false
+      }
       const snapshot = buildSnapshot()
       const baseItem: BotItem | null =
+        latest ??
         activeDetail?.item ??
         existingItem ??
         (queryId !== null

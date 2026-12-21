@@ -849,13 +849,23 @@ test('v0.3: renders Bot task card progress bars, opens dedicated task detail pag
   await view.toggle({ testId: 'monitor:followups' })
   assert.ok(view.find({ text: '升级全局 Agent 总览至 v0.3' }))
   assert.ok(view.find({ text: '构建独立任务详情页' }))
-  assert.equal(view.find({ testId: 'mon-active-bot:item-100:chat' }), null)
+  await view.press({ testId: 'mon-active-bot:item-100:chat' })
+  assert.equal(focusCalls.length, 1)
+  assert.equal(focusCalls[0].sourceBot, 'Leeonn')
+  assert.equal(focusCalls[0].sessionId, snapshot.botItems[0].chatId)
+  assert.equal(focusCalls[0].workspaceId, null)
+  assert.equal(focusCalls[0].terminalHandle, null)
+  assert.equal(focusCalls[0].reopen, false)
+  assert.equal(detailCalls.length, 0)
+  assert.ok(view.find({ text: '已跳转到 Leeonn 的对话' }))
   assert.equal(view.find({ testId: 'mon-active-bot:item-100:workspace' }), null)
   await view.select({ label: '状态视图' }, 'tasks')
   assert.ok(view.find({ text: '已取消的旧方案' }))
   assert.ok(view.find({ text: '已取消' }))
 
-  // 5. Click "查看详情" -> enters dedicated Task Detail Page
+  // The body opens details. Missing source IDs never produce a jump control.
+  assert.equal(view.find({ testId: 'tab-bot:item-cancelled:chat' }), null)
+  assert.ok(view.find({ testId: 'tab-bot:item-cancelled:detail', type: 'ListItem' }))
   await view.press({ testId: 'tab-bot:item-100:detail' })
   assert.equal(detailCalls.length, 1)
   assert.equal(detailCalls[0].number, 100)
@@ -871,13 +881,11 @@ test('v0.3: renders Bot task card progress bars, opens dedicated task detail pag
   assert.ok(view.find({ text: /已将跳转对话和打开工作区需求一并纳入 v0\.3\.0/ }))
 
   await view.press({ testId: 'detail:jump-chat' })
-  assert.equal(focusCalls[0].terminalHandle, null)
-  assert.equal(focusCalls[0].sourceBot, 'Leeonn')
-  assert.equal(focusCalls[0].sessionId, '47cce41b-f94a-42da-9e66-2ab68a81691a')
+  assert.deepEqual(focusCalls[1], focusCalls[0])
   assert.ok(view.find({ text: /已跳转到 Leeonn 的对话/ }))
   await view.press({ testId: 'detail:open-workspace' })
-  assert.equal(focusCalls.length, 2)
-  assert.equal(focusCalls[1].preferWorkspace, true)
+  assert.equal(focusCalls.length, 3)
+  assert.equal(focusCalls[2].preferWorkspace, true)
 
   // 7. Click "← 返回总览" -> returns cleanly to the previous 'tasks' tab!
   await view.press({ testId: 'detail:back' })
@@ -1198,4 +1206,53 @@ test('decision prompts keep routes, paths and commands while hiding handles', as
   view = await mount(panel, { host: mockHost({ requests: { 'monitor.getSnapshot': () => snapshot } }) })
   assert.ok(view.find({ text: '确认 /review /data/ckpt /api/v1/chat' }))
   assert.ok(view.find({ text: '正常运行中' }))
+})
+
+test('follow-up body opens details, and only details can reopen a closed source chat', async () => {
+  const snapshot = sampleFullStackSnapshot()
+  const item = snapshot.botItems[1]
+  item.chatHandle = 'orca_session_id:origin'
+  const reopens: boolean[] = []
+  const host = mockHost({ requests: {
+    'monitor.getSnapshot': () => snapshot,
+    'monitor.focusTask': input => {
+      assert.equal(input.sourceBot, 'Workerr')
+      assert.equal(input.sessionId, 'origin')
+      reopens.push(Boolean(input.reopen))
+      return { ok: Boolean(input.reopen), workspaceOpened: Boolean(input.reopen), terminalFocused: false,
+        canReopen: !input.reopen, message: input.reopen ? '已重新打开' : '对话已关闭，可在详情中重新打开' }
+    },
+    'monitor.getTaskDetail': () => ({
+      ok: true, fromCache: false, fetchedAt: NOW, item, fullDescription: null, fullDoneMeans: null,
+      fullQuestion: null, questionOptions: [], fullWaitReason: null, fullCloseNote: null,
+      events: [], linkedAgents: [], recentTools: []
+    })
+  } })
+  view = await mount(panel, { host })
+  await view.toggle({ testId: 'monitor:followups' })
+  await view.press({ testId: 'mon-active-bot:item-prog:chat' })
+  assert.ok(view.find({ text: '对话已关闭，可在详情中重新打开' }))
+  assert.equal(view.find({ text: '重新打开对话' }), null)
+  await view.press({ testId: 'mon-active-bot:item-prog:detail' })
+  assert.ok(view.find({ text: '重新打开对话' }))
+  await view.press({ testId: 'detail:jump-chat' })
+  assert.deepEqual(reopens, [false, true])
+  assert.ok(view.find({ text: '已重新打开' }))
+  await view.press({ testId: 'detail:back' })
+  assert.equal(view.valueOf({ label: '状态视图' }), 'monitoring')
+  assert.deepEqual(view.errors, [])
+})
+
+test('a follow-up without a source keeps its detail body and disappears when closed', async () => {
+  const snapshot = sampleFullStackSnapshot()
+  const item = snapshot.botItems[1]
+  view = await mount(panel, { host: mockHost({ requests: { 'monitor.getSnapshot': () => snapshot } }) })
+  await view.toggle({ testId: 'monitor:followups' })
+  assert.ok(view.find({ type: 'ListItem', testId: 'mon-active-bot:item-prog:detail' }))
+  assert.equal(view.find({ testId: 'mon-active-bot:item-prog:chat' }), null)
+  for (const status of ['done', 'cancelled'] as const) {
+    await view.post('monitor.snapshot', { ...snapshot, botItems: [{ ...item, status }] })
+    assert.equal(view.find({ testId: 'monitor:followups' }), null)
+    assert.equal(view.find({ text: item.title }), null)
+  }
 })
