@@ -7,8 +7,26 @@ import {
 } from './orca-cli'
 import * as main from './worker'
 import type { BotItem } from './protocol'
+import type { PluginRequests } from 'orca'
 
 const NOW = Date.now()
+
+// The test host can accept values rejected by the desktop's JSON schema.
+// Check the actual tree, without serializing away the offending fields first.
+function assertPanelJson(value: unknown, path = 'response'): void {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return
+  if (typeof value === 'number') {
+    assert.ok(Number.isFinite(value), path + ' must be finite')
+    return
+  }
+  assert.equal(typeof value, 'object', path + ' must be JSON')
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) assertPanelJson(value[i], path + '[' + i + ']')
+    return
+  }
+  assert.equal(Object.getPrototypeOf(value), Object.prototype, path + ' must be a plain object')
+  for (const [key, child] of Object.entries(value as object)) assertPanelJson(child, path + '.' + key)
+}
 
 function emptyCliCollector(overrides?: Partial<CliCollectResult>): OrcaCliCollector {
   return {
@@ -234,6 +252,56 @@ function createMultiProjectHost() {
     }
   })
 }
+
+test('all panel replies and snapshot pushes are JSON trees, even with missing nested CLI fields', async () => {
+  const item: BotItem = {
+    uid: 'task-109', number: 109, botId: 'bot', botName: 'Leeonn', title: '升级插件',
+    status: 'in_progress', description: undefined, doneMeans: null, question: null, waitReason: null,
+    chatTitle: null, dispatchCount: 0, activeDispatchCount: 0, links: [],
+    createdAt: NOW - 1000, updatedAt: NOW, closedAt: null
+  }
+  setOrcaCliCollectorOverride({
+    ...emptyCliCollector({ botItems: [item] }),
+    async showBotItem() {
+      return { ok: true, detail: {
+        item, fullDescription: null, fullDoneMeans: null, fullQuestion: null, fullWaitReason: null,
+        fullCloseNote: null, questionOptions: [], events: [{
+          id: 'e', kind: 'note', actorKind: null, actorName: null, summary: '更新',
+          body: null, fromStatus: undefined, at: NOW
+        }]
+      } }
+    }
+  })
+  const worker = await mountWorker(main, { host: createMultiProjectHost() })
+  try {
+    const responses = {
+      'monitor.getSnapshot': await worker.request('monitor.getSnapshot', { forceRefresh: true }),
+      'monitor.getTaskDetail': await worker.request('monitor.getTaskDetail', {
+        number: 109, botName: 'Leeonn', forceRefresh: true
+      }),
+      'monitor.setAI': await worker.request('monitor.setAI', { enabled: false }),
+      'monitor.track': await worker.request('monitor.track', { action: 'refresh', key: 'missing', question: '' }),
+      'monitor.focusTask': await worker.request('monitor.focusTask', { workspaceId: 'ws-alpha-main' }),
+      'monitor.copyId': await worker.request('monitor.copyId', { value: '' }),
+      'monitor.resumeSession': await worker.request('monitor.resumeSession', {
+        workspaceId: 'ws-alpha-main', agent: 'codex', sessionId: 'sess-alpha-idle'
+      }),
+      'monitor.clearToolActivities': await worker.request('monitor.clearToolActivities')
+    } satisfies Record<keyof PluginRequests, unknown>
+    for (const [name, result] of Object.entries(responses)) assertPanelJson(result, name)
+    const detail = responses['monitor.getTaskDetail']
+    assert.equal(detail.ok, true)
+    assert.equal(Object.hasOwn(detail, 'error'), false)
+    assert.equal(Object.hasOwn(detail.events[0], 'fromStatus'), false)
+    assert.equal(detail.events[0].body, null)
+    assert.equal(responses['monitor.track'].ok, false)
+    assert.equal(responses['monitor.setAI'].snapshot?.aiEnabled, false)
+    assert.ok(worker.posts.some(post => post.event === 'monitor.snapshot'))
+    for (const post of worker.posts) assertPanelJson(post.payload, post.event)
+  } finally {
+    await worker.deactivate()
+  }
+})
 
 test('maps Host API done -> idle and listSessions -> history, and integrates cross-host CLI + Bot Items', async () => {
   setOrcaCliCollectorOverride(
@@ -1164,6 +1232,8 @@ test('v0.3: getTaskDetail caches/refreshes item show, correlates live agent todo
     botName: 'Leeonn',
     number: 100
   })
+  assertPanelJson(detailCached)
+  assert.equal(Object.hasOwn(detailCached, 'error'), false)
   assert.equal(detailCached.ok, true)
   assert.equal(detailCached.fromCache, true)
   assert.equal(detailCached.item.progress?.source, 'agent-todo')
@@ -1180,6 +1250,8 @@ test('v0.3: getTaskDetail caches/refreshes item show, correlates live agent todo
     number: 100,
     forceRefresh: true
   })
+  assertPanelJson(detailForced)
+  assert.equal(Object.hasOwn(detailForced, 'error'), false)
   assert.equal(detailForced.fromCache, false)
   assert.equal(showCalls, prevShowCalls + 1)
 
@@ -1188,6 +1260,7 @@ test('v0.3: getTaskDetail caches/refreshes item show, correlates live agent todo
     botName: 'Leeonn',
     number: 404
   })
+  assertPanelJson(missingDetail)
   assert.equal(missingDetail.ok, false)
   assert.match(missingDetail.error ?? '', /未找到/)
 
@@ -1761,7 +1834,9 @@ test('monitor.track persists across worker restarts and handles changes on the s
   assert.equal(t.progress?.currentStepTitle, '测试')
   assert.equal(t.tracking?.status, 'tracked')
   const args = { key: t.tracking!.key, question: t.tracking!.question }
-  await w.request('monitor.track', { ...args, action: 'complete' })
+  const completed = await w.request('monitor.track', { ...args, action: 'complete' })
+  assertPanelJson(completed)
+  assert.ok(completed.ok)
   await w.deactivate()
   agents = rows('v1', NOW + 500)
   w = await mountWorker(main, { host })

@@ -2,6 +2,7 @@ import { ProgressTracker, TrackingError } from './tracking'
 import { relayConfig } from './summary'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
+import type { PluginRequestInput, PluginRequestOutput, PluginRequests } from 'orca'
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import {
   getActiveOrcaCliCollector,
@@ -334,7 +335,24 @@ function deduplicateWorkingTasks(
   return result
 }
 
+// Orca validates the structured clone before JSON serialization. Omit optional
+// undefined fields at every depth, without mutating shared CLI/host records.
+function panelJson<T>(payload: T): T {
+  return JSON.parse(JSON.stringify(payload))
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
+  function handlePanel<K extends keyof PluginRequests>(
+    name: K,
+    handler: (input: PluginRequestInput<K>) => Promise<PluginRequestOutput<K>>
+  ): Disposable {
+    return orca.panels.handle(name, async input => panelJson(await handler(input)))
+  }
+
+  function postSnapshot(snapshot: MonitorSnapshot) {
+    orca.panels.post('monitor.snapshot', panelJson(snapshot))
+  }
+
   const disposables: Disposable[] = []
   activeDisposables = disposables
   let disposed = false
@@ -2049,7 +2067,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   const broadcastSnapshot = (): MonitorSnapshot => {
     const snapshot = buildSnapshot()
     syncStatusBar(snapshot)
-    orca.panels.post('monitor.snapshot', snapshot)
+    postSnapshot(snapshot)
     return snapshot
   }
 
@@ -2846,13 +2864,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   disposables.push(
-    orca.panels.handle('monitor.track', input =>
+    handlePanel('monitor.track', input =>
       trackingAction(() => tracker.act(input.key, input.action, input.question, Date.now()))),
-    orca.panels.handle('monitor.setAI', input => trackingAction(() => tracker.setAI(input.enabled)))
+    handlePanel('monitor.setAI', input => trackingAction(() => tracker.setAI(input.enabled)))
   )
 
   disposables.push(
-    orca.panels.handle('monitor.getSnapshot', async (input) => {
+    handlePanel('monitor.getSnapshot', async (input) => {
       if (!initialized || input?.forceRefresh) {
         return refreshAll({ forceCli: Boolean(input?.forceRefresh) })
       }
@@ -2865,7 +2883,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   )
 
   disposables.push(
-    orca.panels.handle('monitor.getTaskDetail', async (input) => {
+    handlePanel('monitor.getTaskDetail', async (input) => {
       if (!initialized) {
         await refreshAll({ forceCli: false })
       }
@@ -3001,7 +3019,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
       return {
         ok: Boolean(activeDetail || existingItem),
-        error: fetchError,
+        ...(fetchError === undefined ? {} : { error: fetchError }),
         fromCache,
         fetchedAt,
         item: enriched.item,
@@ -3020,7 +3038,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // A copy is always an explicit gesture. Keep IDs off command lines and never invoke a shell.
   disposables.push(
-    orca.panels.handle('monitor.copyId', async ({ value }) => {
+    handlePanel('monitor.copyId', async ({ value }) => {
       const failed = { ok: false, message: '复制失败，请手动选取下方 ID' }
       if (typeof value !== 'string' || !/^[A-Za-z0-9:_.-]{1,256}$/.test(value)) return failed
       if (!existsSync('/usr/bin/pbcopy')) return { ok: false, message: '当前系统暂不支持自动复制，请手动选取下方 ID' }
@@ -3039,7 +3057,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   )
 
   disposables.push(
-    orca.panels.handle('monitor.focusTask', async (input) => {
+    handlePanel('monitor.focusTask', async (input) => {
       const failure = (message: string) => ({
         ok: false, workspaceOpened: false, terminalFocused: false, message
       })
@@ -3193,7 +3211,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   )
 
   disposables.push(
-    orca.panels.handle('monitor.resumeSession', async (input) => {
+    handlePanel('monitor.resumeSession', async (input) => {
       const workspace = workspaces.get(input.workspaceId)
       if (hostKey(workspace?.hostId) !== 'local') {
         return { ok: false, message: '请在原主机恢复会话' }
@@ -3212,7 +3230,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           sessionId: input.sessionId
         })
         if (!disposed) void refreshAll({ forceCli: false }).then((next) => {
-          if (!disposed) orca.panels.post('monitor.snapshot', next)
+          if (!disposed) postSnapshot(next)
         })
           .catch(() => recordDegraded('refresh', '恢复后请手动刷新'))
         return {
@@ -3227,7 +3245,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   )
 
   disposables.push(
-    orca.panels.handle('monitor.clearToolActivities', async () => {
+    handlePanel('monitor.clearToolActivities', async () => {
       toolActivities = []
       return broadcastSnapshot()
     })
@@ -3238,7 +3256,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   disposables.push(
     orca.commands.register(OPEN_COMMAND_ID, async () => {
       const snapshot = await refreshAll({ forceCli: true })
-      orca.panels.post('monitor.snapshot', snapshot)
+      postSnapshot(snapshot)
 
       if (orca.host.has('commands.run')) {
         await orca.host.call('commands.run', { action: 'sidebar.right.toggle' }).catch(() => null)
