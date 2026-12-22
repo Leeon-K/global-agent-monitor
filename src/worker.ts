@@ -1,5 +1,8 @@
 import { ProgressTracker, TrackingError } from './tracking'
-import { relayConfig } from './summary'
+import { loadRemoteTargets, type RemoteTargets } from './journal-config'
+import { ConversationCache } from './conversation'
+import { clean, digest, relayConfig } from './summary'
+import { localJournal, readJournal } from './journal-reader'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import type { PluginRequestInput, PluginRequestOutput, PluginRequests } from 'orca'
@@ -25,6 +28,7 @@ import type {
   AgentTaskItem,
   AutomationItem,
   BotItem,
+  ConversationAgent,
   HostProject,
   HostStatus,
   LinkedAgentInfo,
@@ -368,6 +372,23 @@ export default function activate(orca: OrcaWorkerApi): void {
   }, undefined, relayConfig, () => Boolean(getActiveOrcaCliCollector().readRecent))
   const trackingReady = tracker.load()
   disposables.push(tracker)
+  let remoteTargets: RemoteTargets = new Map()
+  const conversations = new ConversationCache((host, ids, signal) => {
+    const reader = getActiveOrcaCliCollector().readJournal
+    if (!reader) throw Error('journal unavailable')
+    return reader(host, ids, signal, remoteTargets)
+  }, (host, failed) => {
+    if (disposed || !initialized) return
+    const key = digest(host).slice(0, 12)
+    const source = host === 'local' ? 'journal.local' : 'journal.remote.' + key
+    if (failed) {
+      const name = clean(cliHosts.find(row => row.id === host)?.name ?? '', 60)
+      const label = host === 'local' ? '本机' : name || '远端 ' + key
+      recordDegraded(source, label + ' 的对话拆解暂不可用，稍后自动重试')
+    } else clearDegraded(source)
+    broadcastSnapshot()
+  }, host => remoteTargets.has(host))
+  disposables.push(conversations)
 
   const projects = new Map<string, ProjectSummary>()
   const workspaces = new Map<string, WorkspaceSummary>()
@@ -428,6 +449,24 @@ export default function activate(orca: OrcaWorkerApi): void {
   const clearDegraded = (feature: string): void => {
     degradedMap.delete(feature)
   }
+
+  // Resolve the allowlist before tracking can schedule the first AI estimate.
+  // A stalled filesystem must not hold the first snapshot indefinitely.
+  const journalReady = (async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const targets = await Promise.race([
+        loadRemoteTargets(),
+        new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 1500) })
+      ])
+      if (!targets) throw Error('invalid journal configuration')
+      remoteTargets = targets
+    } catch {
+      recordDegraded('journal.config', '远端映射配置无效或读取超时，已停用远端会话库采集')
+    } finally {
+      clearTimeout(timer)
+    }
+  })()
 
   const resolveWorkspaceId = (rawId: string | null | undefined, path?: string | null): string | null => {
     if (rawId) {
@@ -930,6 +969,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       canFocus: t.canFocus,
       latestTool: t.latestTool,
       progress: t.progress,
+      ...(t.conversation ? { conversation: t.conversation } : {}),
       updatedAt: t.updatedAt
     }))
 
@@ -1103,10 +1143,19 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
+    const children = new Map<string, Pick<ConversationAgent, 'title' | 'status'>>()
+    for (const task of matchedTasks) {
+      for (const child of task.conversation?.agents ?? []) {
+        children.set(task.hostId + ':' + task.sessionId + ':' + child.id, { title: child.title, status: child.status })
+      }
+    }
     return {
       item: {
         ...baseItem,
         ...resolvedWorkspace,
+        ...(progress.source === 'agent-todo' && agentProgress
+          ? { progressAgentId: matchedTasks.find(t => t.progress === agentProgress)?.id } : {}),
+        ...(children.size ? { childAgents: Array.from(children.values()) } : {}),
         progress
       },
       linkedAgents,
@@ -1558,7 +1607,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
     }
 
-    // 2. Remaining CLI agents (local structured sessions like Antigravity/Bot chats + ALL remote GPU host agents)
+    // 2. Remaining CLI agents (local structured sessions like Antigravity/Bot chats + all remote agents)
     for (const cli of cliAgents) {
       if (consumedCliKeys.has(cli.key)) continue
 
@@ -1597,8 +1646,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         })
       }
 
-      const progress = cli.nativeProgress ?? (cli.isRemote ? null
-        : sessionPlan(cli.terminalId, resolvedLocalWsId, cli.agent))
+      const progress = (cli.isRemote ? null : sessionPlan(cli.terminalId, resolvedLocalWsId, cli.agent))
+        ?? cli.nativeProgress ?? null
       const toolBreakdown = !cli.isRemote
         ? lookupTelemetry(toolBreakdownByTarget, cli.terminalId, resolvedLocalWsId, cli.agent)
         : null
@@ -1830,10 +1879,31 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     const confirmed = new Set(cliAgents.filter(a => a.sessionId).map(a => hostKey(a.hostId) + ':' + normalizeSessionId(a.sessionId)))
-    const dedupedTasks = deduplicateWorkingTasks(tasks, workspaces, confirmed)
+    let dedupedTasks = deduplicateWorkingTasks(tasks, workspaces, confirmed)
     dedupedTasks.sort(compareTasks)
     if (initialized && !disposed) {
-      tracker.reconcile(dedupedTasks, cliAgents, now)
+      const reader = getActiveOrcaCliCollector().readJournal
+      const journalEnabled = Boolean(reader)
+      const localDisabled = reader === readJournal && localJournal.reason
+      if (localDisabled) recordDegraded('journal.platform', localDisabled)
+      else clearDegraded('journal.platform')
+      const reachable = new Set<string>()
+      if (cliAvailable && journalEnabled) {
+        for (const agent of cliAgents) {
+          const host = agent.hostId
+          if (!agent.sessionId || (agent.isRemote
+            ? host !== agent.pairedEnvironmentId || !remoteTargets.has(host)
+            : host !== 'local' || localDisabled)) continue
+          reachable.add(host + ':' + normalizeSessionId(agent.sessionId))
+        }
+      }
+      tracker.reconcile(dedupedTasks, cliAgents, now, task => {
+        if (!journalEnabled) return false
+        conversations.attach(task, now)
+        return conversations.pending(task, reachable, now)
+      })
+      conversations.refresh(journalEnabled ? dedupedTasks : [], reachable, now)
+      dedupedTasks = conversations.visible(dedupedTasks, reachable)
       if (tracker.storageError) recordDegraded('storage', '未能保存进度，请检查插件存储权限')
       else clearDegraded('storage')
     }
@@ -2075,6 +2145,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (refreshPromise) return refreshPromise
 
     refreshPromise = (async () => {
+      if (!initialized) await journalReady
       const cliTask = refreshCliData(Boolean(options?.forceCli))
 
       const projectsTask = orca.host.has('project.list')

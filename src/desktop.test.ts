@@ -4,16 +4,16 @@ import { navigateDesktop, type DesktopTarget } from './desktop'
 const prompt = '核对插件的完整端到端跳转和安全回退流程'
 const sidebar = [
   '1 列表框 工作树',
-  '\t2 button (expanded) h800-develop h800-develop 的项目操作',
+  '\t2 button (expanded) remoteA-develop remoteA-develop 的项目操作',
   '\t3 text',
   '\t\t4 container',
   '\t\t\t5 text develop',
-  '\t\t\t6 text h800-lck'
+  '\t\t\t6 text example-remote'
 ].join('\n')
-const tab = '\t7 sortable 工作中 Engine 关闭选项卡 Engine'
+const tab = '\t7 sortable 工作中 Example 关闭选项卡 Example'
 const target: DesktopTarget = {
-  hostId: 'env', hostName: 'h800-lck', workspaceKey: 'wt', workspace: 'develop',
-  project: 'h800-develop', chat: { title: 'Engine', session: 'a', uniquePrompt: prompt },
+  hostId: 'env', hostName: 'example-remote', workspaceKey: 'wt', workspace: 'develop',
+  project: 'remoteA-develop', chat: { title: 'Example', session: 'a', uniquePrompt: prompt },
   cancelled: () => false
 }
 
@@ -48,7 +48,7 @@ async function simulate(mode: string) {
     snapshots++
     let treeText = sidebar
     if (mode === 'collapsed') treeText = sidebar.replace('(expanded)', '')
-    if (mode === 'wrong-host') treeText = sidebar.replace('h800-lck', 'other')
+    if (mode === 'wrong-host') treeText = sidebar.replace('example-remote', 'other')
     if (mode === 'duplicate') treeText += '\n' + sidebar
     if (active) treeText += '\n' + tab + (mode === 'namesake' ? '\n' + tab : '')
     if (selected) treeText += mode === 'unverified' ? '\n8 text ' + prompt : '\n8 button 第 2 条消息，共 2 条：' + prompt

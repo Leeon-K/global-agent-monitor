@@ -25,6 +25,23 @@ export type WorkspaceStatusState = 'working' | 'permission' | 'done' | 'active' 
 
 export type StepStatus = 'completed' | 'in_progress' | 'pending' | 'skipped' | 'failed'
 
+export interface ConversationAgent {
+  id: string
+  title: string
+  status: StepStatus | 'unknown'
+  summary: string | null
+  startedAt: number | null
+  settledAt: number | null
+  updatedAt: number | null
+}
+
+export interface ConversationWork {
+  agents: ConversationAgent[]
+  sampledAt: number
+  stale: boolean
+  partial: boolean
+}
+
 export interface TaskStepItem {
   id?: string
   title: string
@@ -122,6 +139,8 @@ export interface BotItem {
   activeDispatchCount: number
   links: BotItemLinkSummary[]
   progress?: BotItemProgress
+  progressAgentId?: string
+  childAgents?: Pick<ConversationAgent, 'title' | 'status'>[]
   updatedAt: number
   createdAt: number | null
   closedAt: number | null
@@ -140,6 +159,7 @@ export interface TaskDetailEvent {
 }
 
 export interface LinkedAgentInfo {
+  conversation?: ConversationWork
   id: string
   title: string
   agent: string | null
@@ -208,7 +228,7 @@ export interface ProjectSummary {
   isRemote?: boolean
   /** All host IDs where a project with this display name exists */
   hostIds?: string[]
-  /** All host labels (e.g. ['b300-lck', '本机']) where a project with this display name exists */
+  /** All host labels (e.g. ['example-build', '本机']) where a project with this display name exists */
   hostNames?: string[]
   path: string
   hidden: boolean
@@ -268,6 +288,7 @@ export interface TrackingView {
 }
 
 export interface AgentTaskItem {
+  conversation?: ConversationWork
   tracking?: TrackingView
   id: string
   source: 'agent' | 'cli' | 'workspace' | 'session'

@@ -298,10 +298,10 @@ test('computes 4-tier Bot item progress: agent-todo > item-checklist > dispatche
   assert.equal(pNeeds.mode, 'phase')
   assert.equal(pNeeds.percent, 85)
 
-  const pWait = computeBotItemProgress({ status: 'waiting', waitReason: '等待 H800 压测结束' })
+  const pWait = computeBotItemProgress({ status: 'waiting', waitReason: '等待示例导入测试结束' })
   assert.equal(pWait.mode, 'phase')
   assert.equal(pWait.percent, 50)
-  assert.match(pWait.summary, /H800/)
+  assert.match(pWait.summary, /示例导入/)
 
   const pProg = computeBotItemProgress({
     status: 'in_progress',

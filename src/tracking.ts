@@ -139,7 +139,8 @@ export class ProgressTracker {
     this.failures.clear()
   }
 
-  reconcile(tasks: AgentTaskItem[], rows: CliAgentEntry[], now: number) {
+  reconcile(tasks: AgentTaskItem[], rows: CliAgentEntry[], now: number,
+            attachConversation?: (task: AgentTaskItem) => boolean) {
     if (!this.ledger || this.closed) return
     const staging = Boolean(this.pendingAction)
     const data: Ledger = staging ? JSON.parse(JSON.stringify(this.ledger)) : this.ledger
@@ -156,6 +157,7 @@ export class ProgressTracker {
       const key = keyFor(t.hostId, session)
       if (this.available.has(key)) {
         t.tracking = this.available.get(key)!.tracking
+        if (t.tracking?.status === 'tracked') attachConversation?.(t)
         return
       }
       this.available.set(key, t)
@@ -195,7 +197,9 @@ export class ProgressTracker {
       if (!staging) this.previousState.set(key, t.state)
       if (t.progress?.steps.length) active.plan = savedPlan(t.progress)
       else if (active.plan) t.progress = active.plan
-      if (t.progress?.steps.length) return
+      // Journal data is display-only. Never copy it to the ledger or the AI request.
+      const awaitingPlan = attachConversation?.(t)
+      if (t.progress?.steps.length || awaitingPlan) return
       // Streaming replies churn the preview every poll. Wait for a stable turn.
       if (t.state === 'working') return
       const cached = data.aiSummaries[key]

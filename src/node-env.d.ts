@@ -23,11 +23,16 @@ declare module 'node:child_process' {
 }
 
 declare module 'node:fs' {
-  // Only existence checks are synchronous.
+  export const constants: { O_RDONLY: number; O_NOFOLLOW: number; O_NONBLOCK: number; X_OK: number }
+  export function realpathSync(path: string): string
+  export function accessSync(path: string, mode: number): void
+  export function statSync(path: string): { isFile(): boolean }
   export function existsSync(path: string): boolean
 }
 
 declare const process: {
+  platform: string
+  getuid?: () => number
   env: Record<string, string | undefined>
 }
 
@@ -36,9 +41,20 @@ declare module 'node:crypto' {
 }
 
 declare module 'node:fs/promises' {
+  export function open(path: string, flags: number): Promise<{
+    stat(): Promise<{ isFile(): boolean; size: number; mode: number; uid: number }>
+    read(buffer: Uint8Array, offset: number, length: number, position: null): Promise<{ bytesRead: number }>
+    close(): Promise<void>
+  }>
+  export function mkdtemp(prefix: string): Promise<string>
+  export function writeFile(path: string, data: string, options?: { mode?: number }): Promise<void>
+  export function chmod(path: string, mode: number): Promise<void>
+  export function symlink(target: string, path: string): Promise<void>
+  export function rm(path: string, options: { recursive: boolean; force: boolean }): Promise<void>
   export function readFile(path: string, encoding: 'utf8'): Promise<string>
 }
 declare module 'node:os' {
+  export function tmpdir(): string
   export function homedir(): string
 }
 

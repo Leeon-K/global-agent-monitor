@@ -153,7 +153,7 @@ export function normalizeTitleForMatch(raw: string | null | undefined): string |
 
 /**
  * Match two normalized titles allowing either exact equality or truncated-prefix match
- * (e.g. `Compare Deepseek Harness…` vs `Compare Deepseek Harness And Orca`).
+ * (e.g. `Compare Example API…` vs `Compare Example API Versions`).
  */
 export function titlesMatch(a: string | null | undefined, b: string | null | undefined): boolean {
   const na = normalizeTitleForMatch(a)

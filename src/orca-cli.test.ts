@@ -23,6 +23,22 @@ test('resolveOrcaCliBinary prefers ORCA_CLI_COMMAND then existing standard paths
   )
 })
 
+test('remote display names alone or ambiguous pairings never authorize a journal lookup', async () => {
+  const executor: CliExecutor = async (_, args) => {
+    const result = args[0] === 'environment' ? { environments: [
+      { name: 'example-env-id' },
+      { name: 'example-other', id: 'example-env-a' },
+      { name: 'example-other', id: 'example-env-b' }
+    ] } : args[0] === 'worktree' && args.includes('--environment')
+      ? { worktrees: [{ worktreeId: 'example', agents: [{ orcaSessionId: 'example-session', state: 'idle' }] }] }
+      : {}
+    return { exitCode: 0, stderr: '', stdout: JSON.stringify({ ok: true, result }) }
+  }
+  const { agents } = await createOrcaCliCollector({ bin: '/mock/orca', executor }).collect()
+  assert.equal(agents.length, 3)
+  assert.ok(agents.every(a => a.isRemote && !a.pairedEnvironmentId))
+})
+
 test('collects local + multiple remote hosts concurrently and isolates offline/timed-out remote host', async () => {
   const invocations: string[] = []
 
@@ -38,9 +54,9 @@ test('collects local + multiple remote hosts concurrently and isolates offline/t
           ok: true,
           result: {
             environments: [
-              { id: 'env-h800', name: 'h800-lck' },
-              { id: 'env-baige', name: 'baige-h100x2' },
-              { id: 'env-b300', name: 'b300-lck' }
+              { id: 'env-remoteA', name: 'example-remote' },
+              { id: 'env-offlineNode', name: 'example-offline' },
+              { id: 'env-remoteB', name: 'example-build' }
             ]
           }
         })
@@ -58,8 +74,8 @@ test('collects local + multiple remote hosts concurrently and isolates offline/t
               {
                 workspaceKind: 'git',
                 worktreeId: 'wt-local-1',
-                repo: 'global-agent-monitor',
-                path: '/Users/dev/global-agent-monitor',
+                repo: 'example-monitor',
+                path: '/example/dev/example-monitor',
                 branch: 'refs/heads/main',
                 displayName: 'main',
                 unread: false,
@@ -87,7 +103,7 @@ test('collects local + multiple remote hosts concurrently and isolates offline/t
       }
     }
 
-    if (cmd.includes('--environment h800-lck')) {
+    if (cmd.includes('--environment example-remote')) {
       return {
         exitCode: 0,
         stderr: '',
@@ -97,21 +113,21 @@ test('collects local + multiple remote hosts concurrently and isolates offline/t
             worktrees: [
               {
                 workspaceKind: 'git',
-                worktreeId: 'wt-h800-1',
-                repo: 'RoboServe',
-                path: '/home/dev/RoboServe',
-                branch: 'refs/heads/perf/h3',
+                worktreeId: 'wt-remoteA-1',
+                repo: 'ExampleApp',
+                path: '/example/dev/ExampleApp',
+                branch: 'refs/heads/perf/example',
                 displayName: 'staging',
                 unread: true,
                 lastActivityAt: NOW - 10_000,
                 agents: [
                   {
-                    paneKey: 'pane-h800-1',
-                    orcaSessionId: 'sess-h800-done',
+                    paneKey: 'pane-remoteA-1',
+                    orcaSessionId: 'sess-remoteA-done',
                     state: 'done',
                     agentType: 'codex',
-                    conversationName: '双卡 H800 并行加载',
-                    prompt: '对比双 H800 权重并行读取耗时',
+                    conversationName: '批量导入',
+                    prompt: '比较文件批量读取耗时',
                     lastAssistantMessage: '已完成实测，加载耗时下降 42%。',
                     stateStartedAt: NOW - 180_000,
                     updatedAt: NOW - 10_000,
@@ -125,7 +141,7 @@ test('collects local + multiple remote hosts concurrently and isolates offline/t
       }
     }
 
-    if (cmd.includes('--environment baige-h100x2')) {
+    if (cmd.includes('--environment example-offline')) {
       return {
         exitCode: 1,
         stderr: '',
@@ -139,7 +155,7 @@ test('collects local + multiple remote hosts concurrently and isolates offline/t
       }
     }
 
-    if (cmd.includes('--environment b300-lck')) {
+    if (cmd.includes('--environment example-build')) {
       return {
         exitCode: 1,
         stderr: '',
@@ -157,15 +173,15 @@ test('collects local + multiple remote hosts concurrently and isolates offline/t
           ok: true,
           result: {
             bots: [
-              { id: 'bot-1', name: 'Leeonn' },
-              { id: 'bot-2', name: 'Workerr' }
+              { id: 'bot-1', name: 'ExampleBot' },
+              { id: 'bot-2', name: 'HelperBot' }
             ]
           }
         })
       }
     }
 
-    if (cmd.includes('bot item list --bot Leeonn --json')) {
+    if (cmd.includes('bot item list --bot ExampleBot --json')) {
       return {
         exitCode: 0,
         stderr: '',
@@ -173,15 +189,15 @@ test('collects local + multiple remote hosts concurrently and isolates offline/t
           ok: true,
           result: {
             botId: 'bot-1',
-            botName: 'Leeonn',
+            botName: 'ExampleBot',
             items: [
               {
                 uid: 'item-needs',
                 number: 100,
-                title: '审批 FP8 推理分支上线',
+                title: '审批新版报表上线',
                 status: 'needs_you',
-                doneMeans: '主人确认质量指标后上线',
-                question: { text: 'PSNR 降 0.1dB，是否继续？' },
+                doneMeans: '用户确认质量指标后上线',
+                question: { text: '报表已生成，是否继续？' },
                 links: [{ kind: 'dispatch', ref: 'ctx_1', state: 'working', agent: 'codex' }],
                 updatedAt: NOW - 1_000
               }
@@ -191,7 +207,7 @@ test('collects local + multiple remote hosts concurrently and isolates offline/t
       }
     }
 
-    if (cmd.includes('bot item list --bot Leeonn --status done,canceled')) {
+    if (cmd.includes('bot item list --bot ExampleBot --status done,canceled')) {
       return {
         exitCode: 0,
         stderr: '',
@@ -199,7 +215,7 @@ test('collects local + multiple remote hosts concurrently and isolates offline/t
           ok: true,
           result: {
             botId: 'bot-1',
-            botName: 'Leeonn',
+            botName: 'ExampleBot',
             items: [
               {
                 uid: 'item-done',
@@ -227,7 +243,7 @@ test('collects local + multiple remote hosts concurrently and isolates offline/t
       }
     }
 
-    if (cmd.includes('bot item list --bot Workerr --json')) {
+    if (cmd.includes('bot item list --bot HelperBot --json')) {
       return {
         exitCode: 0,
         stderr: '',
@@ -235,12 +251,12 @@ test('collects local + multiple remote hosts concurrently and isolates offline/t
           ok: true,
           result: {
             botId: 'bot-2',
-            botName: 'Workerr',
+            botName: 'HelperBot',
             items: [
               {
                 uid: 'item-prog',
                 number: 93,
-                title: '推理引擎 PyTorch 基线测试',
+                title: '示例导出工具基线测试',
                 status: 'in_progress',
                 doneMeans: '完成无损等价验证',
                 links: [
@@ -265,15 +281,15 @@ test('collects local + multiple remote hosts concurrently and isolates offline/t
   assert.equal(res.degradedReason, null)
   assert.equal(res.hosts.length, 4)
 
-  const h800 = res.hosts.find((h) => h.name === 'h800-lck')
-  const baige = res.hosts.find((h) => h.name === 'baige-h100x2')
-  const b300 = res.hosts.find((h) => h.name === 'b300-lck')
-  assert.equal(h800?.reachable, true)
-  assert.equal(h800?.agentCount, 1)
-  assert.equal(baige?.reachable, false)
-  assert.match(baige?.error ?? '', /离线或不可达/)
-  assert.equal(b300?.reachable, false)
-  assert.match(b300?.error ?? '', /超时/)
+  const remoteA = res.hosts.find((h) => h.name === 'example-remote')
+  const offlineNode = res.hosts.find((h) => h.name === 'example-offline')
+  const remoteB = res.hosts.find((h) => h.name === 'example-build')
+  assert.equal(remoteA?.reachable, true)
+  assert.equal(remoteA?.agentCount, 1)
+  assert.equal(offlineNode?.reachable, false)
+  assert.match(offlineNode?.error ?? '', /离线或不可达/)
+  assert.equal(remoteB?.reachable, false)
+  assert.match(remoteB?.error ?? '', /超时/)
 
   // Verify semantic mapping (done -> idle), branch normalization, secret redaction, lastAsked/lastSaid
   const localAgent = res.agents.find((a) => a.sessionId === 'sess-local-working')
@@ -283,12 +299,13 @@ test('collects local + multiple remote hosts concurrently and isolates offline/t
   assert.ok(!localAgent.lastAsked?.includes('ghp_secret1234567890'))
   assert.match(localAgent.lastAsked ?? '', /已脱敏/)
 
-  const remoteAgent = res.agents.find((a) => a.sessionId === 'sess-h800-done')
+  const remoteAgent = res.agents.find((a) => a.sessionId === 'sess-remoteA-done')
   assert.ok(remoteAgent)
   assert.equal(remoteAgent.state, 'idle') // NEVER "done"!
   assert.equal(remoteAgent.isRemote, true)
-  assert.equal(remoteAgent.hostName, 'h800-lck')
-  assert.equal(remoteAgent.branch, 'perf/h3')
+  assert.equal(remoteAgent.hostName, 'example-remote')
+  assert.equal(remoteAgent.pairedEnvironmentId, 'env-remoteA')
+  assert.equal(remoteAgent.branch, 'perf/example')
   assert.equal(remoteAgent.unread, true)
   assert.match(remoteAgent.lastSaid ?? '', /加载耗时下降 42%/)
 
@@ -296,13 +313,13 @@ test('collects local + multiple remote hosts concurrently and isolates offline/t
   assert.deepEqual(
     res.botItems.map((b) => [b.botName, b.status]),
     [
-      ['Leeonn', 'needs_you'],
-      ['Workerr', 'in_progress'],
-      ['Leeonn', 'done'],
-      ['Leeonn', 'cancelled']
+      ['ExampleBot', 'needs_you'],
+      ['HelperBot', 'in_progress'],
+      ['ExampleBot', 'done'],
+      ['ExampleBot', 'cancelled']
     ]
   )
-  assert.equal(res.botItems[0].question, 'PSNR 降 0.1dB，是否继续？')
+  assert.equal(res.botItems[0].question, '报表已生成，是否继续？')
   assert.equal(res.botItems[1].dispatchCount, 2)
   assert.equal(res.botItems[1].activeDispatchCount, 1)
   assert.ok(invocations.length >= 7)
@@ -341,15 +358,15 @@ test('showBotItem parses item show events, links, reports, question options, and
           item: {
             uid: 'uid-100',
             number: 100,
-            owner: { botId: 'bot-1', name: 'Leeonn' },
-            title: '升级全局 Agent 总览 v0.3',
+            owner: { botId: 'bot-1', name: 'ExampleBot' },
+            title: '升级示例应用新版',
             description: '- [x] 设计协议\n- [ ] 补齐测试',
             doneMeans: '完成进度条与独立详情页并通过全量校验',
             status: 'needs_you',
             chat: {
-              id: '47cce41b-f94a-42da-9e66-2ab68a81691a',
+              id: '00000000-0000-4000-8000-000000000022',
               kind: 'chat',
-              title: 'Compare Deepseek Harness And Orca'
+              title: 'Compare Example API Versions'
             },
             question: {
               text: '是否优先开放远程对话直达？',
@@ -358,7 +375,7 @@ test('showBotItem parses item show events, links, reports, question options, and
             links: [
               {
                 kind: 'dispatch',
-                ref: 'ctx_87707614cd10',
+                ref: 'ctx_example',
                 title: '实现 v0.3.0',
                 state: 'completed',
                 agent: 'antigravity',
@@ -383,7 +400,7 @@ test('showBotItem parses item show events, links, reports, question options, and
               id: 'e1',
               kind: 'made',
               actor: { kind: 'bot', botId: 'bot-1' },
-              data: { title: '升级全局 Agent 总览 v0.3', status: 'planned' },
+              data: { title: '升级示例应用新版', status: 'planned' },
               at: NOW - 300_000
             },
             {
@@ -412,8 +429,8 @@ test('showBotItem parses item show events, links, reports, question options, and
   assert.deepEqual(seenArgs[0], ['bot', 'item', 'show', '100', '--json'])
   assert.equal(res.ok, true)
   assert.ok(res.detail)
-  assert.equal(res.detail.item.chatId, '47cce41b-f94a-42da-9e66-2ab68a81691a')
-  assert.equal(res.detail.item.chatHandle, 'orca_session_id:47cce41b-f94a-42da-9e66-2ab68a81691a')
+  assert.equal(res.detail.item.chatId, '00000000-0000-4000-8000-000000000022')
+  assert.equal(res.detail.item.chatHandle, 'orca_session_id:00000000-0000-4000-8000-000000000022')
   assert.deepEqual(res.detail.questionOptions, [
     '方案 A：直接切远端对话',
     '方案 B — 仅提示主机名'
@@ -441,15 +458,15 @@ test('terminal switch accepts only real handles and a confirmed focus on the req
   })
   const run = (terminalHandle: string, environment?: string) =>
     collector.switchTerminal!({ terminalHandle, environment })
-  for (const value of ['orca_session_id:47cce41b-f94a-42da-9e66-2ab68a81691a', 'sess', 'term_', '']) {
+  for (const value of ['orca_session_id:00000000-0000-4000-8000-000000000022', 'sess', 'term_', '']) {
     assert.equal((await run(value)).ok, false)
   }
   assert.equal(calls.length, 0)
   assert.equal((await run('term_local')).ok, true)
-  assert.equal((await run('term_remote', 'h800-lck')).ok, true)
+  assert.equal((await run('term_remote', 'example-remote')).ok, true)
   assert.deepEqual(calls, [
     ['terminal', 'switch', '--terminal', 'term_local', '--json'],
-    ['terminal', 'switch', '--environment', 'h800-lck', '--terminal', 'term_remote', '--json']
+    ['terminal', 'switch', '--environment', 'example-remote', '--terminal', 'term_remote', '--json']
   ])
   assert.equal((await run('term_stale')).errorCode, 'terminal_handle_stale')
   assert.equal((await run('term_no')).errorCode, 'not_navigated')
@@ -473,9 +490,9 @@ test('v0.3.1: concurrently collects local and remote repo list alongside worktre
           ok: true,
           result: {
             environments: [
-              { id: 'env-b300', name: 'b300-lck' },
-              { id: 'env-empty', name: 'baidu-infra-h800-00' },
-              { id: 'env-offline', name: 'baige-h100x2' }
+              { id: 'env-remoteB', name: 'example-build' },
+              { id: 'env-empty', name: 'example-empty' },
+              { id: 'env-offline', name: 'example-offline' }
             ]
           }
         })
@@ -492,14 +509,14 @@ test('v0.3.1: concurrently collects local and remote repo list alongside worktre
             repos: [
               {
                 id: 'local-repo-1',
-                path: '/Users/leeon/Desktop/coding/global-agent-monitor',
-                displayName: 'global-agent-monitor',
+                path: '/example/projects/example-monitor',
+                displayName: 'example-monitor',
                 kind: 'git'
               },
               {
                 id: 'local-repo-2',
-                path: '/Users/leeon/Desktop/coding/roboserve',
-                displayName: 'roboserve',
+                path: '/example/projects/exampleapp',
+                displayName: 'exampleapp',
                 kind: 'folder'
               }
             ]
@@ -508,7 +525,7 @@ test('v0.3.1: concurrently collects local and remote repo list alongside worktre
       }
     }
 
-    if (cmd === 'repo list --environment b300-lck --json') {
+    if (cmd === 'repo list --environment example-build --json') {
       return {
         exitCode: 0,
         stderr: '',
@@ -517,15 +534,15 @@ test('v0.3.1: concurrently collects local and remote repo list alongside worktre
           result: {
             repos: [
               {
-                id: '4356ad34-79fc-4152-8428-349e9327007a',
-                path: '/root/workspace/roboserve-noca-8700',
-                displayName: 'roboserve-noca-8700',
+                id: '00000000-0000-4000-8000-000000000021',
+                path: '/example/workspace/exampleapp-preview',
+                displayName: 'exampleapp-preview',
                 kind: 'folder'
               },
               {
-                id: '7d65ae2b-3b78-43f5-a5c0-a3e3d7b52057',
-                path: '/home/lichangkang/b300-develop',
-                displayName: 'b300-develop',
+                id: '00000000-0000-4000-8000-000000000023',
+                path: '/example/remote/remoteB-develop',
+                displayName: 'remoteB-develop',
                 kind: 'folder'
               }
             ]
@@ -534,7 +551,7 @@ test('v0.3.1: concurrently collects local and remote repo list alongside worktre
       }
     }
 
-    if (cmd.startsWith('worktree ps --environment b300-lck')) {
+    if (cmd.startsWith('worktree ps --environment example-build')) {
       return {
         exitCode: 0,
         stderr: '',
@@ -544,35 +561,35 @@ test('v0.3.1: concurrently collects local and remote repo list alongside worktre
             worktrees: [
               {
                 workspaceKind: 'git',
-                worktreeId: '4356ad34-79fc-4152-8428-349e9327007a::/root/workspace/roboserve-noca-8700',
-                repoId: '4356ad34-79fc-4152-8428-349e9327007a',
-                repo: 'roboserve-noca-8700',
-                path: '/root/workspace/roboserve-noca-8700',
+                worktreeId: '00000000-0000-4000-8000-000000000021::/example/workspace/exampleapp-preview',
+                repoId: '00000000-0000-4000-8000-000000000021',
+                repo: 'exampleapp-preview',
+                path: '/example/workspace/exampleapp-preview',
                 branch: '',
-                displayName: 'roboserve-noca-8700',
+                displayName: 'exampleapp-preview',
                 lastActivityAt: NOW - 30_000,
                 agents: [
                   {
-                    paneKey: 'structured-agent-session-8821ea77-253d-4a2d-8508-a701a624f611',
-                    address: 'orca_session_id:8821ea77-253d-4a2d-8508-a701a624f611',
-                    orcaSessionId: '8821ea77-253d-4a2d-8508-a701a624f611',
+                    paneKey: 'structured-agent-session-00000000-0000-4000-8000-000000000024',
+                    address: 'orca_session_id:00000000-0000-4000-8000-000000000024',
+                    orcaSessionId: '00000000-0000-4000-8000-000000000024',
                     state: 'done',
                     agentType: 'antigravity',
-                    prompt: '怎么training free的只跑4步去噪？',
-                    conversationName: '核对 B300 8772 部署与算法文档对齐',
-                    lastAssistantMessage: '推理时天然可以不重训直接把 ODE 步数改小到 4 步。',
+                    prompt: '怎样为报表启用分页功能？',
+                    conversationName: '核对示例项目部署文档',
+                    lastAssistantMessage: '可以在报表设置里启用分页并保存。',
                     updatedAt: NOW - 25_000
                   }
                 ]
               },
               {
                 workspaceKind: 'git',
-                worktreeId: '7d65ae2b-3b78-43f5-a5c0-a3e3d7b52057::/home/lichangkang/b300-develop',
-                repoId: '7d65ae2b-3b78-43f5-a5c0-a3e3d7b52057',
-                repo: 'b300-develop',
-                path: '/home/lichangkang/b300-develop',
+                worktreeId: '00000000-0000-4000-8000-000000000023::/example/remote/remoteB-develop',
+                repoId: '00000000-0000-4000-8000-000000000023',
+                repo: 'remoteB-develop',
+                path: '/example/remote/remoteB-develop',
                 branch: '',
-                displayName: 'b300-develop',
+                displayName: 'remoteB-develop',
                 lastActivityAt: NOW - 10_000,
                 agents: []
               }
@@ -582,7 +599,7 @@ test('v0.3.1: concurrently collects local and remote repo list alongside worktre
       }
     }
 
-    if (cmd.includes('--environment baidu-infra-h800-00')) {
+    if (cmd.includes('--environment example-empty')) {
       return {
         exitCode: 0,
         stderr: '',
@@ -593,7 +610,7 @@ test('v0.3.1: concurrently collects local and remote repo list alongside worktre
       }
     }
 
-    if (cmd.includes('--environment baige-h100x2')) {
+    if (cmd.includes('--environment example-offline')) {
       return {
         exitCode: 1,
         stderr: '',
@@ -620,43 +637,43 @@ test('v0.3.1: concurrently collects local and remote repo list alongside worktre
 
   assert.equal(res.available, true)
   assert.ok(invocations.includes('repo list --json'))
-  assert.ok(invocations.includes('repo list --environment b300-lck --json'))
-  assert.ok(invocations.includes('repo list --environment baidu-infra-h800-00 --json'))
-  assert.ok(invocations.includes('repo list --environment baige-h100x2 --json'))
+  assert.ok(invocations.includes('repo list --environment example-build --json'))
+  assert.ok(invocations.includes('repo list --environment example-empty --json'))
+  assert.ok(invocations.includes('repo list --environment example-offline --json'))
 
-  // Both local and remote repos (including 0-conversation b300-develop) are collected
+  // Both local and remote repos (including 0-conversation remoteB-develop) are collected
   const repos = res.repos ?? []
   assert.equal(repos.length, 4)
-  const b300Develop = repos.find((r) => r.displayName === 'b300-develop')
-  assert.ok(b300Develop)
-  assert.equal(b300Develop.hostId, 'env-b300')
-  assert.equal(b300Develop.hostLabel, 'b300-lck')
-  assert.equal(b300Develop.isRemote, true)
-  assert.equal(b300Develop.path, '/home/lichangkang/b300-develop')
+  const remoteBDevelop = repos.find((r) => r.displayName === 'remoteB-develop')
+  assert.ok(remoteBDevelop)
+  assert.equal(remoteBDevelop.hostId, 'env-remoteB')
+  assert.equal(remoteBDevelop.hostLabel, 'example-build')
+  assert.equal(remoteBDevelop.isRemote, true)
+  assert.equal(remoteBDevelop.path, '/example/remote/remoteB-develop')
 
   // Host counts reflect projectCount & offline isolation
-  const b300Host = res.hosts.find((h) => h.name === 'b300-lck')
-  const emptyHost = res.hosts.find((h) => h.name === 'baidu-infra-h800-00')
-  const offlineHost = res.hosts.find((h) => h.name === 'baige-h100x2')
-  assert.equal(b300Host?.reachable, true)
-  assert.equal(b300Host?.projectCount, 2)
-  assert.equal(b300Host?.agentCount, 1)
+  const remoteBHost = res.hosts.find((h) => h.name === 'example-build')
+  const emptyHost = res.hosts.find((h) => h.name === 'example-empty')
+  const offlineHost = res.hosts.find((h) => h.name === 'example-offline')
+  assert.equal(remoteBHost?.reachable, true)
+  assert.equal(remoteBHost?.projectCount, 2)
+  assert.equal(remoteBHost?.agentCount, 1)
   assert.equal(emptyHost?.reachable, true)
   assert.equal(emptyHost?.projectCount, 0)
   assert.equal(emptyHost?.agentCount, 0)
   assert.equal(offlineHost?.reachable, false)
 
   // Remote idle conversation retains conversationName title and repoId
-  const b300Agent = res.agents.find((a) => a.hostName === 'b300-lck')
-  assert.ok(b300Agent)
-  assert.equal(b300Agent.state, 'idle')
-  assert.equal(b300Agent.title, '核对 B300 8772 部署与算法文档对齐')
-  assert.equal(b300Agent.repoId, '4356ad34-79fc-4152-8428-349e9327007a')
+  const remoteBAgent = res.agents.find((a) => a.hostName === 'example-build')
+  assert.ok(remoteBAgent)
+  assert.equal(remoteBAgent.state, 'idle')
+  assert.equal(remoteBAgent.title, '核对示例项目部署文档')
+  assert.equal(remoteBAgent.repoId, '00000000-0000-4000-8000-000000000021')
 })
 
 test('native sessions never leak into terminal handles and retain the real tab title', () => {
   const rows = parseWorktreePsResult({ worktrees: [{
-    worktreeId: 'folder:bot', workspaceKind: 'folder-workspace', botHome: true, bot: 'Leeonn',
+    worktreeId: 'folder:bot', workspaceKind: 'folder-workspace', botHome: true, bot: 'ExampleBot',
     agents: [{ address: 'orca_session_id:abc', conversationName: 'Tab', taskTitle: 'Other' },
       { address: 'term_live' }]
   }] }, { id: 'local', name: '本机', isRemote: false }, NOW)
@@ -673,19 +690,19 @@ test('Bot focus uses a verified local chat, explicit reopen and confirmed sessio
   let sessionId = 'abc'
   const cli = createOrcaCliCollector({ executor: async (_bin, args) => {
     calls.push(args.join(' '))
-    const result = args[2] === 'open' ? { bot: 'Leeonn', focused, sessionId }
-      : { bot: 'Leeonn', chats: [{ id: 'abc', closed }] }
+    const result = args[2] === 'open' ? { bot: 'ExampleBot', focused, sessionId }
+      : { bot: 'ExampleBot', chats: [{ id: 'abc', closed }] }
     return { exitCode: 0, stdout: JSON.stringify({ ok: true, result }), stderr: '' }
   } })
-  const open = (reopen = false) => cli.openBotChat!('Leeonn', 'abc', reopen)
+  const open = (reopen = false) => cli.openBotChat!('ExampleBot', 'abc', reopen)
   assert.equal(await open(), 'focused')
   assert.deepEqual(calls, [
-    'bot chats --bot Leeonn --all --environment local --json',
-    'bot chats open abc --bot Leeonn --focus --environment local --json'
+    'bot chats --bot ExampleBot --all --environment local --json',
+    'bot chats open abc --bot ExampleBot --focus --environment local --json'
   ])
   closed = true
   assert.equal(await open(), 'closed')
-  assert.equal(await cli.openBotChat!('Leeonn', 'missing', false), 'missing')
+  assert.equal(await cli.openBotChat!('ExampleBot', 'missing', false), 'missing')
   assert.equal(calls.length, 4)
   assert.equal(await open(true), 'focused')
   focused = false
@@ -717,17 +734,17 @@ test('reads ten entries from the issuing environment only and checks session ide
     return { exitCode: 0, stderr: '', stdout: JSON.stringify({ ok: true, result: { orcaSessionId: 'chat', entries: [1] } }) }
   } })
   const signal = new AbortController().signal
-  for (const host of ['local', 'env-h800']) {
+  for (const host of ['local', 'env-remoteA']) {
     assert.deepEqual(await collector.readRecent!(host, 'chat', signal), [1])
     assert.deepEqual(commands.at(-1), ['agent', 'read', 'orca_session_id:chat', '--limit', '10', '--environment', host, '--json'])
   }
-  await assert.rejects(collector.readRecent!('env-h800', 'other', signal))
+  await assert.rejects(collector.readRecent!('env-remoteA', 'other', signal))
 })
 
 test('native remote steps are parsed before summary estimation', () => {
   const [row] = parseWorktreePsResult({ worktrees: [{ agents: [{ orcaSessionId: 'chat', progress: {
     steps: [{ title: '读代码', status: 'done' }, { title: '调试', status: 'pending' }]
-  } }] }] }, { id: 'env-h800', name: 'h800-lck', isRemote: true }, NOW)
+  } }] }] }, { id: 'env-remoteA', name: 'example-remote', isRemote: true }, NOW)
   assert.equal(row.nativeProgress?.percent, 50)
 })
 

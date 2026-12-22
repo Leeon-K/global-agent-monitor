@@ -2,6 +2,7 @@ import { navigateDesktop, type DesktopTarget, type JumpResult } from './desktop'
 import { parseProgressFromToolCall } from './progress-parser'
 import type { JsonValue } from 'orca/worker'
 import { digest } from './summary'
+import { readJournal, type JournalReader } from './journal-reader'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import type {
@@ -61,6 +62,8 @@ export interface CliRepoEntry {
 
 export interface CliAgentEntry {
   key: string
+  /** Only present for an unambiguous, explicitly identified pairing. */
+  pairedEnvironmentId?: string
   hostId: string
   hostName: string
   isRemote: boolean
@@ -145,6 +148,7 @@ export interface CliCollectResult {
 }
 
 export interface OrcaCliCollector {
+  readJournal?: JournalReader
   collect(): Promise<CliCollectResult>
   readRecent?(hostId: string, session: string, signal: AbortSignal): Promise<unknown[]>
   showBotItem?(id: string | number, options?: { timeoutMs?: number }): Promise<BotItemShowResult>
@@ -952,6 +956,7 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
   }
 
   return {
+    readJournal,
     async readRecent(hostId, session, signal) {
       signal.throwIfAborted()
       const raw = await executor(resolveBin(), [
@@ -1105,7 +1110,7 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
       }
 
       // Extract paired remote environments
-      const remoteEnvs: { id: string; name: string }[] = []
+      const remoteEnvs: { id: string; name: string; pairedId: string | null }[] = []
       if (envCall.parsed?.ok && envCall.parsed.result) {
         const rawEnvs = Array.isArray(envCall.parsed.result.environments)
           ? envCall.parsed.result.environments
@@ -1114,9 +1119,10 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
           if (!rawEnv || typeof rawEnv !== 'object' || Array.isArray(rawEnv)) continue
           const obj = rawEnv as Record<string, unknown>
           const name = asString(obj.name)
-          const id = asString(obj.id) ?? name
+          const pairedId = asString(obj.id)
+          const id = pairedId ?? name
           if (id && name && name !== 'local') {
-            remoteEnvs.push({ id, name })
+            remoteEnvs.push({ id, name, pairedId })
           }
         }
       }
@@ -1160,6 +1166,12 @@ export function createOrcaCliCollector(options: OrcaCliCollectorOptions = {}): O
           const remoteAgents = psOk
             ? parseWorktreePsResult(psRes.parsed!.result!, hostInfo, collectedAt)
             : []
+          // Old CLI versions may return a display name alone. That is enough
+          // for the list, but must never authorize a journal connection.
+          if (env.pairedId && !remoteEnvs.some(other => other !== env &&
+              (other.name === env.name || other.id === env.id))) {
+            for (const agent of remoteAgents) agent.pairedEnvironmentId = env.pairedId
+          }
           const remoteRepos = repoOk
             ? parseRepoListResult(repoRes.parsed!.result!, hostInfo)
             : []

@@ -39,6 +39,8 @@ import type {
   BotItemLinkSummary,
   BotItemProgress,
   BotItemStatus,
+  ConversationAgent,
+  ConversationWork,
   HostProject,
   HostStatus,
   LinkedAgentInfo,
@@ -606,9 +608,17 @@ export function setup(ctx: PanelContext): void {
         if (updatedItem) {
           set(taskDetailAtom, {
             ...currentDetail,
+            linkedAgents: currentDetail.linkedAgents.map(agent => {
+              const live = next.tasks.find(t => t.hostId === agent.hostId && t.sessionId === agent.sessionId && t.id === agent.id)
+                ?? (agent.sessionId && next.tasks.find(t => t.hostId === agent.hostId && t.sessionId === agent.sessionId))
+              return live ? { ...agent, id: live.id, conversation: live.conversation, progress: live.progress,
+                updatedAt: live.updatedAt, state: live.state } : { ...agent, conversation: undefined }
+            }),
             item: {
               ...currentDetail.item,
               ...updatedItem,
+              childAgents: updatedItem.childAgents,
+              progressAgentId: updatedItem.progressAgentId,
               progress: updatedItem.progress ?? currentDetail.item.progress
             }
           })
@@ -635,6 +645,47 @@ function shortTitle(raw: string, fallback = ''): string {
   return truncateText(text || fallback, 48)
 }
 
+const childStatus = { completed: '已完成', in_progress: '运行中', failed: '失败',
+  pending: '待开始', skipped: '已跳过', unknown: '无法核实' }
+
+function childSummary(agents: Pick<ConversationAgent, 'title' | 'status'>[]) {
+  const done = agents.filter(a => a.status === 'completed').length
+  const active = agents.find(a => a.status === 'failed') ?? agents.find(a => a.status === 'in_progress')
+    ?? agents.find(a => a.status !== 'completed') ?? agents[0]
+  return `子 Agent · ${done}/${agents.length} 完成 · ${childStatus[active.status]} ${active.title}`
+}
+
+function ConversationDetails({ work }: { work: ConversationWork }) {
+  if (!work.agents.length && !work.stale && !work.partial) return null
+  return (
+    <Stack gap="xs">
+      {work.stale || work.partial ? (
+        <Row gap="xs" wrap>
+          <Text size="xs" tone="warning">{[work.stale && '上次采集', work.partial && '仅显示部分记录'].filter(Boolean).join(' · ')}</Text>
+          <RelativeTime at={work.sampledAt} format="short" muted />
+        </Row>
+      ) : null}
+      {work.agents.length ? <Text weight="semibold" size="xs">对话内子 Agent</Text> : null}
+      {work.agents.map(agent => {
+        const end = agent.settledAt ?? (agent.status === 'in_progress' ? work.sampledAt : null)
+        return (
+          <Box key={agent.id} background="muted" radius="sm" padding="xs" gap="xs">
+            <Row gap="xs" align="center" wrap>
+              <Badge tone={agent.status === 'completed' ? 'success' : agent.status === 'failed' ? 'danger'
+                : agent.status === 'in_progress' ? 'accent' : 'neutral'}>{childStatus[agent.status]}</Badge>
+              {agent.startedAt && end && end >= agent.startedAt
+                ? <Text muted size="xs">{formatDurationMs(end - agent.startedAt)}</Text> : null}
+              {agent.updatedAt ? <RelativeTime at={agent.updatedAt} format="short" muted /> : null}
+            </Row>
+            <Text size="xs" weight="medium">{agent.title}</Text>
+            {agent.summary ? <Text muted size="xs">{agent.summary}</Text> : null}
+          </Box>
+        )
+      })}
+    </Stack>
+  )
+}
+
 function BotItemCard(props: { item: BotItem; keyPrefix: string; busyId: string | null }) {
   const { item, keyPrefix, busyId } = props
   const chatId = sourceChatId(item)
@@ -657,6 +708,7 @@ function BotItemCard(props: { item: BotItem; keyPrefix: string; busyId: string |
         <ListItem key={`${keyPrefix}:${item.uid}:detail`} onPress={() => openTaskDetail(item)}>
           <Stack gap="xs">
             <Text weight="medium" truncate>{shortTitle(item.title, '未命名任务')}</Text>
+            {item.childAgents?.length ? <Text size="xs" truncate>{childSummary(item.childAgents)}</Text> : null}
             {next && shortTitle(next) ? <Text size="xs" muted={!item.question}
               tone={item.question ? 'warning' : 'neutral'} truncate>{shortTitle(next)}</Text> : null}
             {progress.mode === 'steps' && progress.percent !== null ? (
@@ -737,6 +789,11 @@ function AgentTaskCard(props: { task: AgentTaskItem; busyId: string | null; rowI
           }} />
       </Row>
       <Text weight="medium" truncate>{shortTitle(task.title, '未命名会话')}</Text>
+      {task.conversation?.agents.length ? (
+        <Text size="xs" truncate>{task.conversation.stale ? '缓存 · ' : ''}{childSummary(task.conversation.agents)}</Text>
+      ) : task.conversation?.stale || task.conversation?.partial ? (
+        <Text size="xs" muted>{[task.conversation.stale && '上次采集', task.conversation.partial && '仅显示部分记录'].filter(Boolean).join(' · ')}</Text>
+      ) : null}
       {progress ? (
         <Progress label={`${progress.completedCount}/${progress.totalCount} 步`} value={progress.percent} />
       ) : ai ? (
@@ -770,6 +827,16 @@ function AgentTaskCard(props: { task: AgentTaskItem; busyId: string | null; rowI
           <Text size="sm">{task.title}</Text>
           <Text muted size="xs">{joinUniqueMetaParts([task.projectName, task.workspaceName, task.branch, task.pathShort])}</Text>
           <Text muted size="xs">{joinUniqueMetaParts([task.agent, task.messageCount ? `${task.messageCount} 条消息` : null, tokens])}</Text>
+          {task.conversation ? <ConversationDetails work={task.conversation} /> : null}
+          {progress ? (
+            <Row gap="xs" align="center" wrap>
+              <Text weight="medium" size="xs">{`步骤 · ${progress.sourceTool}`}</Text>
+              <RelativeTime at={progress.updatedAt} format="short" muted />
+            </Row>
+          ) : null}
+          {progress?.steps.map((step, index) => (
+            <Text key={`${id}:step:${index}`} size="xs">{`${stepStatusIcon(step.status)} ${step.title}`}</Text>
+          ))}
           {tracked && !progress && !tracking.unavailable && task.state !== 'working' && read(snapshotAtom)?.aiEnabled !== false ? (
             <Button key={id + ':refresh'} size="xs" variant="ghost" disabled={busyId !== null || tracking.pending}
               onPress={() => void track(tracking, 'refresh', id)}>刷新总结</Button>
@@ -778,9 +845,6 @@ function AgentTaskCard(props: { task: AgentTaskItem; busyId: string | null; rowI
           {task.lastSaid ? <Text size="xs">{`最新回复：${task.lastSaid}`}</Text> : null}
           {breakdown ? <Text muted size="xs">{`本轮工具：${breakdown}`}</Text> : null}
           {task.latestTool ? <Text size="xs" muted>{task.latestTool.tool} · {task.latestTool.inputSummary}</Text> : null}
-          {progress?.steps.map((step, index) => (
-            <Text key={`${id}:step:${index}`} size="xs">{`${stepStatusIcon(step.status)} ${step.title}`}</Text>
-          ))}
           {task.sessionId ? <SessionId value={stripSessionPrefix(task.sessionId)} actionId={detailId} /> : null}
           {botHistory || read(reopenAtom) === id ? (
             <Button key={id + ':reopen'} size="xs" variant="outline" disabled={busyId !== null}
@@ -873,7 +937,7 @@ function DispatchLinkCard(props: { link: BotItemLinkSummary; index: number }) {
   )
 }
 
-function LinkedAgentRow(props: { agent: LinkedAgentInfo; busyId: string | null }) {
+function LinkedAgentRow(props: { agent: LinkedAgentInfo; busyId: string | null; primary: boolean }) {
   const { agent, busyId } = props
   const actionId = `detail-agent:${agent.id}`
 
@@ -903,6 +967,18 @@ function LinkedAgentRow(props: { agent: LinkedAgentInfo; busyId: string | null }
         {`工作区：${agent.workspaceName}`}
       </Text>
 
+      {agent.conversation ? <ConversationDetails work={agent.conversation} /> : null}
+      {agent.conversation && agent.progress ? (
+        <Stack gap="xs">
+          <Row gap="xs" wrap>
+            <Text size="xs">{props.primary ? '步骤见上方清单' : agent.progress.sourceTool}</Text>
+            <RelativeTime at={agent.progress.updatedAt} format="short" muted />
+          </Row>
+          {!props.primary ? agent.progress.steps.map((step, index) => (
+            <Text key={`${actionId}:step:${index}`} size="xs">{`${stepStatusIcon(step.status)} ${step.title}`}</Text>
+          )) : null}
+        </Stack>
+      ) : null}
       {agent.latestTool ? (
         <Box padding="xs" radius="sm" background="muted" gap="none">
           <Row gap="xs" align="center" wrap>
@@ -1292,7 +1368,7 @@ function TaskDetailView(props: {
             <Badge tone="accent">{detail.linkedAgents.length}</Badge>
           </Row>
           {detail.linkedAgents.map((agent) => (
-            <LinkedAgentRow key={`la:${agent.id}`} agent={agent} busyId={busyId} />
+            <LinkedAgentRow key={`la:${agent.id}`} agent={agent} busyId={busyId} primary={agent.id === item.progressAgentId} />
           ))}
         </Stack>
       ) : null}
@@ -2433,7 +2509,9 @@ export default function GlobalAgentMonitorPanel() {
           task.tracking?.estimate?.summary,
           task.tracking?.estimate?.stage,
           task.tracking?.fallback,
-          task.progress?.currentStepTitle
+          task.progress?.currentStepTitle,
+          ...(task.conversation?.agents.map(a => a.title) ?? []),
+          ...(task.progress?.steps.map(s => s.title) ?? [])
         ],
         query
       )
@@ -2458,7 +2536,9 @@ export default function GlobalAgentMonitorPanel() {
           item.waitReason,
           item.chatTitle,
           item.progress?.summary,
-          item.progress?.currentStepTitle
+          item.progress?.currentStepTitle,
+          ...(item.childAgents?.map(a => a.title) ?? []),
+          ...(item.progress?.steps.map(s => s.title) ?? [])
         ],
         query
       )
@@ -2654,7 +2734,7 @@ export default function GlobalAgentMonitorPanel() {
                 description={
                   hasFilter
                     ? '请尝试调整搜索词或切换 Bot 筛选。'
-                    : '当 Leeonn / Workerr / scientist 等 Bot 建立任务卡后，将在此展示真实推进进度条、代办项与独立详情页。'
+                    : '当 Bot 建立任务卡后，将在此展示真实推进进度条、代办项与独立详情页。'
                 }
               />
             ) : (

@@ -18,7 +18,7 @@ function store() {
 function sample(session = 'test', question = '目标', said = '回复', at = now) {
   const [row] = parseWorktreePsResult({ worktrees: [{ agents: [{
     orcaSessionId: session, state: 'done', updatedAt: at, prompt: question, lastAssistantMessage: said
-  }] }] }, { id: 'env', name: 'h800', isRemote: true }, now)
+  }] }] }, { id: 'env', name: 'remoteA', isRemote: true }, now)
   const task = { ...row, id: session, projectName: 'project', source: 'cli', progress: null } as unknown as AgentTaskItem
   return { row, task }
 }
@@ -27,6 +27,23 @@ function run(tracker: ProgressTracker, s = sample(), time = now) {
   return s.task.tracking!
 }
 const tick = () => new Promise<void>(resolve => setTimeout(resolve, 0))
+
+test('both views of a tracked session receive journal data without persisting it', async () => {
+  const storage = store()
+  const tracker = new ProgressTracker(storage, () => {})
+  await tracker.load()
+  const { row, task } = sample()
+  const second = { ...task, id: 'alternate' }
+  tracker.reconcile([task, second], [row], now, t => {
+    t.conversation = { agents: [], partial: true, stale: false, sampledAt: now }
+    return false
+  })
+  assert.equal(task.conversation?.partial, true)
+  assert.equal(second.conversation?.partial, true)
+  await tick()
+  assert.ok(!JSON.stringify(decodeLedger(await storage.get())).includes('sampledAt'))
+  tracker.dispose()
+})
 
 test('seed 24 hours, keep idle and missing sessions, persist completion and reopen only for a new question', async () => {
   const storage = store()

@@ -6,6 +6,8 @@ import {
   type OrcaCliCollector
 } from './orca-cli'
 import * as main from './worker'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import type { BotItem } from './protocol'
 import type { PluginRequests } from 'orca'
 
@@ -68,14 +70,14 @@ function createMultiProjectHost() {
             name: 'Alpha Web',
             kind: 'git',
             hostId: 'local',
-            path: '/Users/dev/code/alpha'
+            path: '/example/dev/code/alpha'
           },
           {
             id: 'proj-beta',
             name: 'Beta API',
             kind: 'git',
             hostId: 'local',
-            path: '/Users/dev/code/beta'
+            path: '/example/dev/code/beta'
           }
         ],
         truncated: false
@@ -88,7 +90,7 @@ function createMultiProjectHost() {
             name: 'alpha-main',
             project: 'Alpha Web',
             projectId: 'proj-alpha',
-            path: '/Users/dev/code/alpha',
+            path: '/example/dev/code/alpha',
             branch: 'main',
             hostId: 'local',
             status: {
@@ -104,7 +106,7 @@ function createMultiProjectHost() {
             name: 'alpha-feat-ui',
             project: 'Alpha Web',
             projectId: 'proj-alpha',
-            path: '/Users/dev/code/alpha-wt/feat-ui',
+            path: '/example/dev/code/alpha-wt/feat-ui',
             branch: 'feat/ui',
             hostId: 'local',
             status: {
@@ -120,7 +122,7 @@ function createMultiProjectHost() {
             name: 'beta-hotfix',
             project: 'Beta API',
             projectId: 'proj-beta',
-            path: '/Users/dev/code/beta-wt/hotfix',
+            path: '/example/dev/code/beta-wt/hotfix',
             branch: 'fix/auth',
             hostId: 'runtime:local',
             status: {
@@ -253,9 +255,145 @@ function createMultiProjectHost() {
   })
 }
 
+async function withConfig(data: string, run: () => Promise<void>) {
+  const dir = await mkdtemp(tmpdir() + '/example-worker-')
+  const previous = process.env.GLOBAL_AGENT_MONITOR_CONFIG
+  try {
+    const path = dir + '/config.json'
+    await writeFile(path, data, {mode: 0o600})
+    process.env.GLOBAL_AGENT_MONITOR_CONFIG = path
+    await run()
+  } finally {
+    if (previous === undefined) delete process.env.GLOBAL_AGENT_MONITOR_CONFIG
+    else process.env.GLOBAL_AGENT_MONITOR_CONFIG = previous
+    await rm(dir, {recursive:true, force:true})
+  }
+}
+
+test('invalid journal.config degrades on the first snapshot without disabling local reads', async () => {
+  await withConfig('{', async () => {
+    const reads: string[] = []
+    const agents = parseWorktreePsResult({ worktrees: [{ worktreeId:'example', agents:[{
+      orcaSessionId:'00000000-0000-4000-8000-000000000001', state:'working', updatedAt:NOW
+    }] }] }, { id:'local', name:'Local', isRemote:false }, NOW)
+    setOrcaCliCollectorOverride({ ...emptyCliCollector({ agents }), async readJournal(host, ids) {
+      reads.push(host)
+      return { [ids[0]]:null }
+    } })
+    const worker = await mountWorker(main, { host: mockHost() })
+    try {
+      const snapshot = await worker.request('monitor.getSnapshot')
+      assert.ok(snapshot.degraded.some(d => d.feature === 'journal.config'))
+      assert.deepEqual(reads, ['local'])
+      assertPanelJson(snapshot)
+    } finally { await worker.deactivate() }
+  })
+})
+
+test('first snapshot honors remote mappings and host failures stay distinct across configuration order', async () => {
+  const hosts = ['alpha','beta'].map(name => ({ id:'env-' + name, name, isLocal:false,
+    reachable:true, error:null, agentCount:1, workingCount:0 }))
+  const remotes = hosts.map(h => ({environmentId:h.id, alias:'example-' + h.name, user:'example-user'}))
+  const agents = hosts.flatMap(h => parseWorktreePsResult({ worktrees: [{worktreeId:'example', agents:[{
+    orcaSessionId:'00000000-0000-4000-8000-000000000001', prompt:'example', state:'idle', updatedAt:NOW
+  }] }] }, {id:h.id, name:h.name, isRemote:true}, NOW).map(row => ({...row, pairedEnvironmentId:h.id})))
+  const keys: string[][] = []
+  for (const order of [remotes, remotes.slice().reverse()]) {
+    await withConfig(JSON.stringify({remotes:order}), async () => {
+      const reads: string[] = []
+      let release!: () => void
+      const pause = new Promise<void>(resolve => { release = resolve })
+      setOrcaCliCollectorOverride({ ...emptyCliCollector({ agents, hosts }), async readJournal(host, _, _signal, targets) {
+        reads.push(targets?.get(host)?.alias ?? '')
+        await pause
+        throw Error('offline')
+      } })
+      const worker = await mountWorker(main, {host:mockHost()})
+      try {
+        const first = await worker.request('monitor.getSnapshot')
+        assert.deepEqual(reads.sort(), ['example-alpha','example-beta'])
+        assert.ok(!first.degraded.some(d => d.feature.startsWith('journal.')))
+        release()
+        await new Promise(resolve => setTimeout(resolve, 0))
+        const snapshot = await worker.request('monitor.getSnapshot')
+        const errors = snapshot.degraded.filter(d => d.feature.startsWith('journal.remote.'))
+        assert.equal(errors.length, 2)
+        keys.push(hosts.map(h => errors.find(d => d.reason.includes(h.name))!.feature))
+        assert.equal(new Set(keys.at(-1)).size, 2)
+        assert.ok(!JSON.stringify(errors).includes('example-'))
+      } finally { release(); await worker.deactivate() }
+    })
+  }
+  assert.deepEqual(keys[0], keys[1])
+})
+
+test('local sessionPlan from a terminal hook outranks nativeProgress from the CLI', async () => {
+  const agents = parseWorktreePsResult({ worktrees:[{worktreeId:'example', agents:[{
+    orcaSessionId:'example-chat', terminalId:'term_example', state:'working', agentType:'codex',
+    progress:{steps:[{title:'CLI plan',status:'in_progress'}]}, updatedAt:NOW
+  }] }] }, {id:'local', name:'Local', isRemote:false}, NOW)
+  setOrcaCliCollectorOverride(emptyCliCollector({agents}))
+  const worker = await mountWorker(main, {host:mockHost()})
+  try {
+    const first = await worker.request('monitor.getSnapshot')
+    assert.equal(first.tasks[0].progress?.currentStepTitle, 'CLI plan')
+    await worker.hooks.fire('agent.tool.before', {agent:'codex', workspaceId:'example', terminalId:'term_example',
+      tool:'update_plan', input:{plan:[{step:'Hook plan', status:'in_progress'}]}, callId:'example'})
+    const refreshed = await worker.request('monitor.getSnapshot', {forceRefresh:true})
+    assert.equal(refreshed.tasks.find(t => t.sessionId === 'example-chat')?.progress?.currentStepTitle, 'Hook plan')
+  } finally { await worker.deactivate() }
+})
+
+test('late journal data enriches cards and detail without blocking snapshots or incrementing dispatch counts', async () => {
+  const id = '00000000-0000-4000-8000-000000000003'
+  const item: BotItem = {
+    uid: 'task-300', number: 300, botId: 'bot', botName: 'ExampleBot', title: '原生拆解',
+    status: 'in_progress', doneMeans: null, question: null, waitReason: null, chatId: id,
+    chatTitle: null, dispatchCount: 0, activeDispatchCount: 0, links: [],
+    createdAt: NOW - 1000, updatedAt: NOW, closedAt: null
+  }
+  const agents = parseWorktreePsResult({ worktrees: [{ worktreeId: 'ws', agents: [
+    { orcaSessionId: id, agentType: 'antigravity', prompt: '目标', state: 'working', updatedAt: NOW }
+  ] }] }, { id: 'local', name: '本机', isRemote: false }, NOW)
+  let release!: () => void
+  const pause = new Promise<void>(resolve => { release = resolve })
+  let reads = 0
+  setOrcaCliCollectorOverride(emptyCliCollector())
+  const worker = await mountWorker(main, { host: mockHost() })
+  await worker.request('monitor.getSnapshot')
+  setOrcaCliCollectorOverride({
+    ...emptyCliCollector({ agents, botItems: [item] }),
+    async readJournal() {
+      reads++
+      await pause
+      return { [id]: { agents: [{ id: 'agent', label: '整合', state: 'completed' }], calls: [],
+        plans: [{ tool: 'update_steps', input: { steps: [{ title: '验证', status: 'in_progress' }] } }] } }
+    }
+  })
+  try {
+    const first = await worker.request('monitor.getSnapshot', { forceRefresh: true })
+    assert.equal(first.tasks[0].conversation, undefined)
+    release()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const snapshot = await worker.request('monitor.getSnapshot')
+    assert.equal(snapshot.tasks[0].conversation?.agents[0].title, '整合')
+    assert.equal(snapshot.botItems[0].childAgents?.length, 1)
+    assert.equal(snapshot.botItems[0].dispatchCount, 0)
+    assert.equal(snapshot.counts.working, 1)
+    const detail = await worker.request('monitor.getTaskDetail', { number: 300, botName: 'ExampleBot' })
+    assert.equal(detail.linkedAgents[0].conversation?.agents.length, 1)
+    assert.equal(detail.item.progressAgentId, snapshot.tasks[0].id)
+    assert.equal(detail.item.progress?.currentStepTitle, '验证')
+    assert.equal(reads, 1)
+    assertPanelJson(snapshot)
+    assertPanelJson(detail)
+    for (const post of worker.posts) assertPanelJson(post.payload, post.event)
+  } finally { await worker.deactivate() }
+})
+
 test('all panel replies and snapshot pushes are JSON trees, even with missing nested CLI fields', async () => {
   const item: BotItem = {
-    uid: 'task-109', number: 109, botId: 'bot', botName: 'Leeonn', title: '升级插件',
+    uid: 'task-109', number: 109, botId: 'bot', botName: 'ExampleBot', title: '升级插件',
     status: 'in_progress', description: undefined, doneMeans: null, question: null, waitReason: null,
     chatTitle: null, dispatchCount: 0, activeDispatchCount: 0, links: [],
     createdAt: NOW - 1000, updatedAt: NOW, closedAt: null
@@ -277,7 +415,7 @@ test('all panel replies and snapshot pushes are JSON trees, even with missing ne
     const responses = {
       'monitor.getSnapshot': await worker.request('monitor.getSnapshot', { forceRefresh: true }),
       'monitor.getTaskDetail': await worker.request('monitor.getTaskDetail', {
-        number: 109, botName: 'Leeonn', forceRefresh: true
+        number: 109, botName: 'ExampleBot', forceRefresh: true
       }),
       'monitor.setAI': await worker.request('monitor.setAI', { enabled: false }),
       'monitor.track': await worker.request('monitor.track', { action: 'refresh', key: 'missing', question: '' }),
@@ -308,35 +446,35 @@ test('maps Host API done -> idle and listSessions -> history, and integrates cro
     emptyCliCollector({
       hosts: [
         { id: 'local', name: '本机', isLocal: true, reachable: true, error: null, agentCount: 0, workingCount: 0 },
-        { id: 'env-h800', name: 'h800-lck', isLocal: false, reachable: true, error: null, agentCount: 1, workingCount: 1 },
-        { id: 'env-baige', name: 'baige-h100x2', isLocal: false, reachable: false, error: '远端离线或不可达', agentCount: 0, workingCount: 0 }
+        { id: 'env-remoteA', name: 'example-remote', isLocal: false, reachable: true, error: null, agentCount: 1, workingCount: 1 },
+        { id: 'env-offlineNode', name: 'example-offline', isLocal: false, reachable: false, error: '远端离线或不可达', agentCount: 0, workingCount: 0 }
       ],
       agents: [
         {
-          key: 'cli:env-h800:sess-remote-1',
-          hostId: 'env-h800',
-          hostName: 'h800-lck',
+          key: 'cli:env-remoteA:sess-remote-1',
+          hostId: 'env-remoteA',
+          hostName: 'example-remote',
           isRemote: true,
-          worktreeId: 'wt-h800',
-          repoName: 'RoboServe',
+          worktreeId: 'wt-remoteA',
+          repoName: 'ExampleApp',
           workspaceName: 'staging',
           workspaceKind: 'worktree',
-          path: '/home/dev/RoboServe',
-          branch: 'perf/h3',
+          path: '/example/dev/ExampleApp',
+          branch: 'perf/example',
           botName: null,
           paneKey: 'pane-remote-1',
           terminalId: null,
           sessionId: 'sess-remote-1',
           agent: 'antigravity',
-          title: 'H800 并行加载压测',
-          taskTitle: 'H800 并行加载压测',
-          alternateTitles: ['H800 并行加载压测'],
+          title: '批量导入测试',
+          taskTitle: '批量导入测试',
+          alternateTitles: ['批量导入测试'],
           state: 'working',
           outcome: null,
           startedAt: NOW - 240_000,
           updatedAt: NOW - 240_000, // silent for 4m -> stalled!
           unread: false,
-          lastAsked: '对比双卡加载耗时',
+          lastAsked: '对比文件导入耗时',
           lastSaid: null,
           toolName: 'execute',
           toolInputSummary: 'pytest bench.py'
@@ -347,11 +485,11 @@ test('maps Host API done -> idle and listSessions -> history, and integrates cro
           uid: 'bot-needs-1',
           number: 101,
           botId: 'b1',
-          botName: 'Leeonn',
-          title: '确认 FP8 量化指标',
+          botName: 'ExampleBot',
+          title: '确认报表指标',
           status: 'needs_you',
           doneMeans: '确认是否上线',
-          question: 'PSNR 下降 0.1dB，是否接受？',
+          question: '已完成验证，是否接受？',
           waitReason: null,
           chatTitle: 'Home',
           dispatchCount: 1,
@@ -365,8 +503,8 @@ test('maps Host API done -> idle and listSessions -> history, and integrates cro
           uid: 'bot-prog-1',
           number: 99,
           botId: 'b1',
-          botName: 'Leeonn',
-          title: '升级全局 Agent 总览 v0.2',
+          botName: 'ExampleBot',
+          title: '升级示例应用旧版',
           status: 'in_progress',
           doneMeans: '通过 validate/test/check',
           question: null,
@@ -383,7 +521,7 @@ test('maps Host API done -> idle and listSessions -> history, and integrates cro
           uid: 'bot-done-1',
           number: 98,
           botId: 'b1',
-          botName: 'Leeonn',
+          botName: 'ExampleBot',
           title: 'v0.1 插件交付',
           status: 'done',
           doneMeans: '交付 v0.1',
@@ -411,7 +549,7 @@ test('maps Host API done -> idle and listSessions -> history, and integrates cro
   assert.equal(snapshot.counts.waiting, 0)
   assert.equal(snapshot.counts.botNeedsYou, 1)
   assert.equal(snapshot.counts.needsAttention, 3) // blocked, stalled and Bot decision
-  assert.equal(snapshot.counts.working, 2) // 1 local + 1 remote h800-lck
+  assert.equal(snapshot.counts.working, 2) // 1 local + 1 remote example-remote
   assert.equal(snapshot.counts.idle, 1) // local Host API `done` mapped to `idle`!
   assert.equal(snapshot.counts.history, 1) // historical listSessions entry
   assert.equal(snapshot.counts.activeBotItems, 1)
@@ -424,14 +562,14 @@ test('maps Host API done -> idle and listSessions -> history, and integrates cro
     [
       ['blocked', '本机', 'agent'],
       ['working', '本机', 'agent'],
-      ['working', 'h800-lck', 'cli'],
+      ['working', 'example-remote', 'cli'],
       ['idle', '本机', 'agent'],
       ['history', '本机', 'session']
     ]
   )
 
   // Remote silent agent (>3 min) is marked stalled
-  const remoteTask = snapshot.tasks.find((t) => t.hostName === 'h800-lck')
+  const remoteTask = snapshot.tasks.find((t) => t.hostName === 'example-remote')
   assert.equal(remoteTask?.stalled, true)
   assert.equal(remoteTask?.isRemote, true)
 
@@ -578,12 +716,12 @@ test('focusTask handles remote workspaces gracefully without throwing, and local
   const remoteRes = await worker.request('monitor.focusTask', {
     workspaceId: 'remote-wt-999',
     terminalId: null,
-    hostName: 'h800-lck',
+    hostName: 'example-remote',
     workspaceName: 'staging',
     isRemote: true
   })
   assert.equal(remoteRes.ok, false)
-  assert.match(remoteRes.message ?? '', /h800-lck/)
+  assert.match(remoteRes.message ?? '', /example-remote/)
   assert.match(remoteRes.message ?? '', /staging/)
 
   // Missing terminal switching cannot count as navigation.
@@ -641,7 +779,7 @@ test('degrades cleanly when both optional Host APIs and orca CLI are unavailable
             name: 'demo-repo',
             project: 'Demo',
             projectId: null,
-            path: '/Users/dev/demo-repo',
+            path: '/example/dev/demo-repo',
             branch: 'main',
             hostId: 'runtime:local',
             status: { state: 'done', unread: false, terminalCount: 0, lastActivityAt: NOW }
@@ -682,31 +820,31 @@ test('regression #1: deduplicates same local session across Host API, CLI, and l
     emptyCliCollector({
       agents: [
         {
-          key: 'cli:local:47cce41b-f94a-42da-9e66-2ab68a81691a',
+          key: 'cli:local:00000000-0000-4000-8000-000000000022',
           hostId: 'local',
           hostName: '本机',
           isRemote: false,
-          worktreeId: 'folder:leeonn',
+          worktreeId: 'folder:examplebot',
           repoName: 'Bots',
-          workspaceName: 'Leeonn',
+          workspaceName: 'ExampleBot',
           workspaceKind: 'folder',
-          path: '/Users/leeon/.orca/bots/leeonn/',
+          path: '/example/user/.orca/bots/examplebot/',
           branch: null,
-          botName: 'Leeonn',
+          botName: 'ExampleBot',
           paneKey:
-            'structured-agent-session-47cce41b-f94a-42da-9e66-2ab68a81691a:e5543ace-8031-4e37-a055-f913360eb104',
+            'structured-agent-session-00000000-0000-4000-8000-000000000022:00000000-0000-4000-8000-000000000025',
           terminalId: null,
-          sessionId: '47cce41b-f94a-42da-9e66-2ab68a81691a',
+          sessionId: '00000000-0000-4000-8000-000000000022',
           agent: 'antigravity',
-          title: 'Compare Deepseek Harness And Orca',
+          title: 'Compare Example API Versions',
           taskTitle: null,
-          alternateTitles: ['Compare Deepseek Harness And Orca', 'Leeonn'],
+          alternateTitles: ['Compare Example API Versions', 'ExampleBot'],
           state: 'working',
           outcome: null,
           startedAt: NOW - 30_000,
           updatedAt: NOW - 2_000,
           unread: true,
-          lastAsked: '对比 DeepSeek Harness 和 Orca 架构差异',
+          lastAsked: '对比示例服务的接口差异',
           lastSaid: '已完成对比分析',
           toolName: 'execute',
           toolInputSummary: 'orca plugin shot .'
@@ -720,7 +858,7 @@ test('regression #1: deduplicates same local session across Host API, CLI, and l
           repoName: 'Demo',
           workspaceName: 'main',
           workspaceKind: 'worktree',
-          path: '/Users/leeon/demo',
+          path: '/example/user/demo',
           branch: 'main',
           botName: null,
           paneKey: 'pane-prefixed-1',
@@ -750,12 +888,12 @@ test('regression #1: deduplicates same local session across Host API, CLI, and l
       'workspace.list': {
         workspaces: [
           {
-            id: 'folder:leeonn',
+            id: 'folder:examplebot',
             kind: 'folder',
-            name: 'Leeonn',
+            name: 'ExampleBot',
             project: 'Bots',
             projectId: null,
-            path: '/Users/leeon/.orca/bots/leeonn',
+            path: '/example/user/.orca/bots/examplebot',
             branch: null,
             hostId: 'local',
             status: { state: 'working', unread: false, terminalCount: 0, lastActivityAt: NOW - 5_000 }
@@ -766,7 +904,7 @@ test('regression #1: deduplicates same local session across Host API, CLI, and l
             name: 'main',
             project: 'Demo',
             projectId: null,
-            path: '/Users/leeon/demo',
+            path: '/example/user/demo',
             branch: 'main',
             hostId: 'runtime:local',
             status: { state: 'working', unread: false, terminalCount: 0, lastActivityAt: NOW - 5_000 }
@@ -777,13 +915,13 @@ test('regression #1: deduplicates same local session across Host API, CLI, and l
       'workspace.readContext': null,
       'terminal.list': { terminals: [], truncated: false },
       'agents.list': (params?: { workspaceId?: string }) => {
-        if (params?.workspaceId === 'folder:leeonn') {
+        if (params?.workspaceId === 'folder:examplebot') {
           // Simulates real Host API returning structured session WITHOUT sessionId/terminalId
           return {
             agents: [
               {
                 terminalId: null,
-                title: 'Compare Deepseek Harness And Orca',
+                title: 'Compare Example API Versions',
                 agent: 'antigravity',
                 state: 'working',
                 stateStartedAt: NOW - 30_000,
@@ -813,10 +951,10 @@ test('regression #1: deduplicates same local session across Host API, CLI, and l
         sessions: [
           {
             // Inner pane UUID from Antigravity conversation
-            sessionId: 'e5543ace-8031-4e37-a055-f913360eb104',
+            sessionId: '00000000-0000-4000-8000-000000000025',
             agent: 'antigravity',
-            title: 'Compare Deepseek Harness And Orca',
-            workspaceId: 'folder:leeonn',
+            title: 'Compare Example API Versions',
+            workspaceId: 'folder:examplebot',
             hostId: 'local',
             branch: null,
             createdAt: NOW - 60_000,
@@ -836,14 +974,14 @@ test('regression #1: deduplicates same local session across Host API, CLI, and l
   const worker = await mountWorker(main, { host })
   const snapshot = await worker.request('monitor.getSnapshot', { forceRefresh: true })
 
-  // Exactly 1 card for Compare Deepseek Harness And Orca (NOT 2 or 3!) with fused CLI + session fields
-  const leeonnCards = snapshot.tasks.filter((t) => t.title === 'Compare Deepseek Harness And Orca')
-  assert.equal(leeonnCards.length, 1)
-  assert.equal(leeonnCards[0].unread, true)
-  assert.equal(leeonnCards[0].lastAsked, '对比 DeepSeek Harness 和 Orca 架构差异')
-  assert.equal(leeonnCards[0].latestTool?.tool, 'execute')
-  assert.equal(leeonnCards[0].messageCount, 15)
-  assert.equal(leeonnCards[0].totalTokens, 18_500)
+  // Exactly 1 card for Compare Example API Versions (NOT 2 or 3!) with fused CLI + session fields
+  const examplebotCards = snapshot.tasks.filter((t) => t.title === 'Compare Example API Versions')
+  assert.equal(examplebotCards.length, 1)
+  assert.equal(examplebotCards[0].unread, true)
+  assert.equal(examplebotCards[0].lastAsked, '对比示例服务的接口差异')
+  assert.equal(examplebotCards[0].latestTool?.tool, 'execute')
+  assert.equal(examplebotCards[0].messageCount, 15)
+  assert.equal(examplebotCards[0].totalTokens, 18_500)
 
   // Exactly 1 card for prefixed UUID session
   const prefixedCards = snapshot.tasks.filter((t) => t.title === '前缀 UUID 会话')
@@ -866,10 +1004,10 @@ test('regression #2: downgrades stale listSessions running:true when realtime so
           hostName: '本机',
           isRemote: false,
           worktreeId: 'ws-monitor',
-          repoName: 'global-agent-monitor',
+          repoName: 'example-monitor',
           workspaceName: 'main',
           workspaceKind: 'worktree',
-          path: '/Users/leeon/Desktop/coding/global-agent-monitor',
+          path: '/example/projects/example-monitor',
           branch: 'main',
           botName: null,
           paneKey: 'pane-fresher-idle',
@@ -902,9 +1040,9 @@ test('regression #2: downgrades stale listSessions running:true when realtime so
             id: 'ws-monitor',
             kind: 'worktree',
             name: 'main',
-            project: 'global-agent-monitor',
+            project: 'example-monitor',
             projectId: null,
-            path: '/Users/leeon/Desktop/coding/global-agent-monitor',
+            path: '/example/projects/example-monitor',
             branch: 'main',
             hostId: 'local',
             status: { state: 'inactive', unread: false, terminalCount: 0, lastActivityAt: NOW - 780_000 }
@@ -931,7 +1069,7 @@ test('regression #2: downgrades stale listSessions running:true when realtime so
           {
             sessionId: 'sess-stale-worker-v02',
             agent: 'antigravity',
-            title: '升级 global-agent-monitor 插件至 v0.2（进度条+跨主机+Bot任务卡）',
+            title: '升级示例应用并增加导航',
             workspaceId: 'ws-monitor',
             hostId: 'local',
             branch: 'main',
@@ -978,16 +1116,16 @@ test('v0.3: getTaskDetail caches/refreshes item show, correlates live agent todo
         {
           uid: 'item-100',
           number: 100,
-          botId: 'bot-leeonn',
-          botName: 'Leeonn',
-          title: '升级全局 Agent 总览 v0.3',
+          botId: 'bot-examplebot',
+          botName: 'ExampleBot',
+          title: '升级示例应用新版',
           status: 'in_progress',
           doneMeans: '完成任务卡进度条与独立详情页',
           question: null,
           waitReason: null,
-          chatId: '47cce41b-f94a-42da-9e66-2ab68a81691a',
-          chatHandle: 'orca_session_id:47cce41b-f94a-42da-9e66-2ab68a81691a',
-          chatTitle: 'Compare Deepseek Harness And Orca',
+          chatId: '00000000-0000-4000-8000-000000000022',
+          chatHandle: 'orca_session_id:00000000-0000-4000-8000-000000000022',
+          chatTitle: 'Compare Example API Versions',
           dispatchCount: 1,
           activeDispatchCount: 1,
           links: [
@@ -1006,16 +1144,16 @@ test('v0.3: getTaskDetail caches/refreshes item show, correlates live agent todo
         {
           uid: 'item-99-done',
           number: 99,
-          botId: 'bot-leeonn',
-          botName: 'Leeonn',
+          botId: 'bot-examplebot',
+          botName: 'ExampleBot',
           title: '历史已结项任务（同对话）',
           status: 'done',
           doneMeans: '已完成验收',
           question: null,
           waitReason: null,
-          chatId: '47cce41b-f94a-42da-9e66-2ab68a81691a',
-          chatHandle: 'orca_session_id:47cce41b-f94a-42da-9e66-2ab68a81691a',
-          chatTitle: 'Compare Deepseek Harness And Orca',
+          chatId: '00000000-0000-4000-8000-000000000022',
+          chatHandle: 'orca_session_id:00000000-0000-4000-8000-000000000022',
+          chatTitle: 'Compare Example API Versions',
           dispatchCount: 0,
           activeDispatchCount: 0,
           links: [],
@@ -1027,7 +1165,7 @@ test('v0.3: getTaskDetail caches/refreshes item show, correlates live agent todo
       botWorks: [
         {
           id: 'work-1',
-          botName: 'Leeonn',
+          botName: 'ExampleBot',
           dispatchId: 'ctx_v03',
           title: '实现侧边栏组件',
           agent: 'claude',
@@ -1035,7 +1173,7 @@ test('v0.3: getTaskDetail caches/refreshes item show, correlates live agent todo
           workspace: 'alpha-feat-ui',
           server: null,
           startedAt: NOW - 60_000,
-          sourceTitle: 'Compare Deepseek Harness And Orca'
+          sourceTitle: 'Compare Example API Versions'
         }
       ]
     }),
@@ -1048,17 +1186,17 @@ test('v0.3: getTaskDetail caches/refreshes item show, correlates live agent todo
             item: {
               uid: 'item-100',
               number: 100,
-              botId: 'bot-leeonn',
-              botName: 'Leeonn',
-              title: '升级全局 Agent 总览 v0.3',
+              botId: 'bot-examplebot',
+              botName: 'ExampleBot',
+              title: '升级示例应用新版',
               status: 'in_progress',
               description: '任务背景说明',
               doneMeans: '完成任务卡进度条与独立详情页',
               question: null,
               waitReason: null,
-              chatId: '47cce41b-f94a-42da-9e66-2ab68a81691a',
-              chatHandle: 'orca_session_id:47cce41b-f94a-42da-9e66-2ab68a81691a',
-              chatTitle: 'Compare Deepseek Harness And Orca',
+              chatId: '00000000-0000-4000-8000-000000000022',
+              chatHandle: 'orca_session_id:00000000-0000-4000-8000-000000000022',
+              chatTitle: 'Compare Example API Versions',
               dispatchCount: 1,
               activeDispatchCount: 1,
               links: [
@@ -1086,7 +1224,7 @@ test('v0.3: getTaskDetail caches/refreshes item show, correlates live agent todo
                 id: 'e1',
                 kind: 'made',
                 actorKind: 'bot',
-                actorName: 'Leeonn',
+                actorName: 'ExampleBot',
                 summary: '创建任务卡',
                 body: null,
                 at: NOW - 60_000
@@ -1095,7 +1233,7 @@ test('v0.3: getTaskDetail caches/refreshes item show, correlates live agent todo
                 id: 'e2',
                 kind: 'commented',
                 actorKind: 'bot',
-                actorName: 'Leeonn',
+                actorName: 'ExampleBot',
                 summary: '进展备注',
                 body: '- [x] 完成协议扩展\n- [ ] 实现详情页',
                 at: NOW - 5_000
@@ -1108,7 +1246,7 @@ test('v0.3: getTaskDetail caches/refreshes item show, correlates live agent todo
     }
   })
 
-  // Include a Bot folder workspace for Leeonn so item-99-done resolves to Bot folder fallback
+  // Include a Bot folder workspace for ExampleBot so item-99-done resolves to Bot folder fallback
   const host = mockHost({
     results: {
       'project.list': {
@@ -1118,7 +1256,7 @@ test('v0.3: getTaskDetail caches/refreshes item show, correlates live agent todo
             name: 'Alpha Web',
             kind: 'git',
             hostId: 'local',
-            path: '/Users/dev/code/alpha'
+            path: '/example/dev/code/alpha'
           }
         ],
         truncated: false
@@ -1131,18 +1269,18 @@ test('v0.3: getTaskDetail caches/refreshes item show, correlates live agent todo
             name: 'alpha-feat-ui',
             project: 'Alpha Web',
             projectId: 'proj-alpha',
-            path: '/Users/dev/code/alpha-wt/feat-ui',
+            path: '/example/dev/code/alpha-wt/feat-ui',
             branch: 'feat/ui',
             hostId: 'local',
             status: { state: 'working', unread: false, terminalCount: 1, lastActivityAt: NOW - 10_000 }
           },
           {
-            id: 'folder:leeonn',
+            id: 'folder:examplebot',
             kind: 'folder',
-            name: 'Leeonn',
+            name: 'ExampleBot',
             project: 'Bots',
             projectId: null,
-            path: '/Users/leeon/.orca/bots/leeonn',
+            path: '/example/user/.orca/bots/examplebot',
             branch: null,
             hostId: 'local',
             status: { state: 'done', unread: false, terminalCount: 0, lastActivityAt: NOW - 20_000 }
@@ -1187,13 +1325,13 @@ test('v0.3: getTaskDetail caches/refreshes item show, correlates live agent todo
   assert.equal(item100Initial.workspaceId, 'ws-alpha-feat')
   assert.equal(item100Initial.workspaceName, 'alpha-feat-ui')
 
-  // Closed item #99 in SAME chat does NOT inherit live progress, shows 100% done, and falls back to Leeonn folder workspace!
+  // Closed item #99 in SAME chat does NOT inherit live progress, shows 100% done, and falls back to ExampleBot folder workspace!
   const item99 = snapshot.botItems.find((b) => b.number === 99)
   assert.ok(item99)
   assert.equal(item99.progress?.source, 'phase')
   assert.equal(item99.progress?.percent, 100)
-  assert.equal(item99.workspaceId, 'folder:leeonn')
-  assert.equal(item99.workspaceName, 'Leeonn')
+  assert.equal(item99.workspaceId, 'folder:examplebot')
+  assert.equal(item99.workspaceName, 'ExampleBot')
 
   // Fire live Agent TodoWrite hook -> upgrades item #100 to Priority 1 (`agent-todo`, 75%)
   await worker.hooks.fire('agent.tool.before', {
@@ -1229,7 +1367,7 @@ test('v0.3: getTaskDetail caches/refreshes item show, correlates live agent todo
   })
 
   const detailCached = await worker.request('monitor.getTaskDetail', {
-    botName: 'Leeonn',
+    botName: 'ExampleBot',
     number: 100
   })
   assertPanelJson(detailCached)
@@ -1246,7 +1384,7 @@ test('v0.3: getTaskDetail caches/refreshes item show, correlates live agent todo
 
   const prevShowCalls = showCalls
   const detailForced = await worker.request('monitor.getTaskDetail', {
-    botName: 'Leeonn',
+    botName: 'ExampleBot',
     number: 100,
     forceRefresh: true
   })
@@ -1257,7 +1395,7 @@ test('v0.3: getTaskDetail caches/refreshes item show, correlates live agent todo
 
   // Missing item degrades gracefully with ok: false and Chinese error
   const missingDetail = await worker.request('monitor.getTaskDetail', {
-    botName: 'Leeonn',
+    botName: 'ExampleBot',
     number: 404
   })
   assertPanelJson(missingDetail)
@@ -1285,14 +1423,14 @@ test('routes chats, source Bot folders, terminal failures and paired hosts indep
   setOrcaCliCollectorOverride({
     ...emptyCliCollector({
       hosts: [
-        { id: 'env-h800', name: 'h800-lck', isLocal: false, reachable: true, error: null, agentCount: 1, workingCount: 0 },
-        { id: 'env-2', name: 'h800-2-lck', isLocal: false, reachable: false, error: 'remote_runtime_unavailable', agentCount: 0, workingCount: 0 }
+        { id: 'env-remoteA', name: 'example-remote', isLocal: false, reachable: true, error: null, agentCount: 1, workingCount: 0 },
+        { id: 'env-2', name: 'example-secondary', isLocal: false, reachable: false, error: 'remote_runtime_unavailable', agentCount: 0, workingCount: 0 }
       ],
       agents: [{
         key: 'bot-chat', botHome: true, alternateTitles: [], terminalId: null, sessionId: 'source', paneKey: null, agent: 'codex',
         hostId: 'local', hostName: '本机', isRemote: false, worktreeId: 'folder:bot',
-        repoName: 'Bots', workspaceName: 'Leeonn', workspaceKind: 'folder', botName: 'Leeonn',
-        path: '/Users/test/.orca/bots/leeonn', branch: null, title: 'source', taskTitle: null,
+        repoName: 'Bots', workspaceName: 'ExampleBot', workspaceKind: 'folder', botName: 'ExampleBot',
+        path: '/example/test/.orca/bots/examplebot', branch: null, title: 'source', taskTitle: null,
         state: 'idle', outcome: null, startedAt: null, updatedAt: NOW, unread: false,
         lastAsked: null, lastSaid: null, toolName: null, toolInputSummary: null
       }]
@@ -1315,7 +1453,7 @@ test('routes chats, source Bot folders, terminal failures and paired hosts indep
             name: 'main',
             project: 'demo',
             projectId: null,
-            path: '/Users/dev/demo',
+            path: '/example/dev/demo',
             branch: 'main',
             hostId: 'local',
             status: { state: 'working', unread: false, terminalCount: 1, lastActivityAt: NOW }
@@ -1338,26 +1476,26 @@ test('routes chats, source Bot folders, terminal failures and paired hosts indep
   await worker.request('monitor.getSnapshot', { forceRefresh: true })
 
   const local = { workspaceId: 'ws-local', isRemote: false }
-  const remote = { ...local, hostId: 'env-h800', hostName: 'h800-lck', isRemote: true }
+  const remote = { ...local, hostId: 'env-remoteA', hostName: 'example-remote', isRemote: true }
   const chat = { terminalHandle: 'orca_session_id:source', sessionId: 'source' }
   const localChat = await worker.request('monitor.focusTask', { ...local, ...chat })
   assert.equal(localChat.workspaceOpened, true)
   assert.equal(localChat.terminalFocused, false)
   assert.match(localChat.message ?? '', /请在左侧点选对话/)
-  const bot = await worker.request('monitor.focusTask', { ...local, ...chat, sourceBot: 'Leeonn' })
+  const bot = await worker.request('monitor.focusTask', { ...local, ...chat, sourceBot: 'ExampleBot' })
   assert.equal(bot.workspaceOpened, true)
   assert.deepEqual(host.callsOf('workspace.open'), [{ workspaceId: 'ws-local' }, { workspaceId: 'folder:bot' }])
-  const closed = await worker.request('monitor.focusTask', { sessionId: 'closed', sourceBot: 'Leeonn' })
+  const closed = await worker.request('monitor.focusTask', { sessionId: 'closed', sourceBot: 'ExampleBot' })
   assert.equal(closed.terminalFocused, false)
   assert.match(closed.message ?? '', /来源对话未在当前列表/)
   const missing = await worker.request('monitor.focusTask', { ...chat, sessionId: 'closed', sourceBot: 'missing' })
   assert.equal(missing.ok, false)
   const remoteChat = await worker.request('monitor.focusTask', { ...remote, ...chat })
   assert.equal(remoteChat.ok, false)
-  assert.match(remoteChat.message ?? '', /请在 h800-lck 下选择/)
+  assert.match(remoteChat.message ?? '', /请在 example-remote 下选择/)
   const offline = await worker.request('monitor.focusTask', { ...remote, hostId: 'env-2', terminalId: 'term_off' })
   assert.equal(offline.ok, false)
-  assert.match(offline.message ?? '', /h800-2-lck 离线/)
+  assert.match(offline.message ?? '', /example-secondary 离线/)
   const unknown = await worker.request('monitor.focusTask', { ...remote, hostId: 'unpaired', terminalId: 'term_unknown' })
   assert.equal(unknown.ok, false)
   const remoteWs = await worker.request('monitor.focusTask', { ...remote, terminalId: 'term_remote', preferWorkspace: true })
@@ -1368,7 +1506,7 @@ test('routes chats, source Bot folders, terminal failures and paired hosts indep
   assert.equal(localTerm.terminalFocused, true)
   assert.equal(remoteTerm.terminalFocused, true)
   assert.deepEqual(switchCalls, [
-    { terminalHandle: 'term_local' }, { terminalHandle: 'term_remote', environment: 'env-h800' }
+    { terminalHandle: 'term_local' }, { terminalHandle: 'term_remote', environment: 'env-remoteA' }
   ])
   const failed = await worker.request('monitor.focusTask', { ...local, terminalId: 'term_bad' })
   assert.equal(failed.ok, false)
@@ -1388,21 +1526,21 @@ test('v0.3 regression: deduplicates restarted dual-session working cards with sa
           hostId: 'local',
           hostName: '本机',
           isRemote: false,
-          worktreeId: 'folder:leeonn',
+          worktreeId: 'folder:examplebot',
           repoName: 'Bots',
-          workspaceName: 'Leeonn',
+          workspaceName: 'ExampleBot',
           workspaceKind: 'folder',
-          path: '/Users/leeon/.orca/bots/leeonn/',
+          path: '/example/user/.orca/bots/examplebot/',
           branch: null,
-          botName: 'Leeonn',
+          botName: 'ExampleBot',
           paneKey: 'structured-agent-session-old-session-1111:inner-old-1111',
           terminalId: null,
           terminalHandle: null,
           sessionId: 'old-session-1111',
           agent: 'antigravity',
-          title: 'Compare Deepseek Harness And Orca',
+          title: 'Compare Example API Versions',
           taskTitle: null,
-          alternateTitles: ['Compare Deepseek Harness And Orca'],
+          alternateTitles: ['Compare Example API Versions'],
           state: 'working',
           outcome: null,
           startedAt: NOW - 120_000,
@@ -1418,13 +1556,13 @@ test('v0.3 regression: deduplicates restarted dual-session working cards with sa
           hostId: 'local',
           hostName: '本机',
           isRemote: false,
-          worktreeId: 'folder:leeonn',
+          worktreeId: 'folder:examplebot',
           repoName: 'Bots',
-          workspaceName: 'Leeonn',
+          workspaceName: 'ExampleBot',
           workspaceKind: 'folder',
-          path: '/Users/leeon/.orca/bots/leeonn',
+          path: '/example/user/.orca/bots/examplebot',
           branch: null,
-          botName: 'Leeonn',
+          botName: 'ExampleBot',
           paneKey: 'structured-agent-session-distinct-2222:inner-2222',
           terminalId: null,
           terminalHandle: null,
@@ -1453,12 +1591,12 @@ test('v0.3 regression: deduplicates restarted dual-session working cards with sa
       'workspace.list': {
         workspaces: [
           {
-            id: 'folder:leeonn',
+            id: 'folder:examplebot',
             kind: 'folder',
-            name: 'Leeonn',
+            name: 'ExampleBot',
             project: 'Bots',
             projectId: null,
-            path: '/Users/leeon/.orca/bots/leeonn',
+            path: '/example/user/.orca/bots/examplebot',
             branch: null,
             hostId: 'local',
             status: { state: 'working', unread: true, terminalCount: 0, lastActivityAt: NOW - 1_000 }
@@ -1473,7 +1611,7 @@ test('v0.3 regression: deduplicates restarted dual-session working cards with sa
           {
             // Old sessionId still reported as working alongside new sessionId after restart
             terminalId: null,
-            title: 'Compare Deepseek Harness And Orca',
+            title: 'Compare Example API Versions',
             agent: 'antigravity',
             state: 'working',
             stateStartedAt: NOW - 120_000,
@@ -1482,7 +1620,7 @@ test('v0.3 regression: deduplicates restarted dual-session working cards with sa
           {
             // New sessionId after Orca restart! Same workspace, agent, and title!
             terminalId: null,
-            title: 'Compare Deepseek Harness And Orca',
+            title: 'Compare Example API Versions',
             agent: 'antigravity',
             state: 'working',
             stateStartedAt: NOW - 5_000,
@@ -1495,8 +1633,8 @@ test('v0.3 regression: deduplicates restarted dual-session working cards with sa
           {
             sessionId: 'old-session-1111',
             agent: 'antigravity',
-            title: 'Compare Deepseek Harness And Orca',
-            workspaceId: 'folder:leeonn',
+            title: 'Compare Example API Versions',
+            workspaceId: 'folder:examplebot',
             hostId: 'local',
             branch: null,
             createdAt: NOW - 120_000,
@@ -1508,8 +1646,8 @@ test('v0.3 regression: deduplicates restarted dual-session working cards with sa
           {
             sessionId: 'new-session-9999',
             agent: 'antigravity',
-            title: 'Compare Deepseek Harness And Orca',
-            workspaceId: 'folder:leeonn',
+            title: 'Compare Example API Versions',
+            workspaceId: 'folder:examplebot',
             hostId: 'local',
             branch: null,
             createdAt: NOW - 10_000,
@@ -1530,7 +1668,7 @@ test('v0.3 regression: deduplicates restarted dual-session working cards with sa
   const snapshot = await worker.request('monitor.getSnapshot', { forceRefresh: true })
 
   const compareCards = snapshot.tasks.filter(
-    (t) => t.title === 'Compare Deepseek Harness And Orca' && t.state === 'working'
+    (t) => t.title === 'Compare Example API Versions' && t.state === 'working'
   )
   // Deduplicated into exactly ONE working card, preserving max messageCount/totalTokens & unread!
   assert.equal(compareCards.length, 1)
@@ -1551,88 +1689,88 @@ test('v0.3.1: merges local and remote CLI repos into hostProjects & projects, pr
     emptyCliCollector({
       hosts: [
         { id: 'local', name: '本机', isLocal: true, reachable: true, error: null, agentCount: 0, workingCount: 0, projectCount: 2 },
-        { id: 'env-b300', name: 'b300-lck', isLocal: false, reachable: true, error: null, agentCount: 1, workingCount: 0, projectCount: 2 },
-        { id: 'env-h800', name: 'h800-lck', isLocal: false, reachable: true, error: null, agentCount: 0, workingCount: 0, projectCount: 1 }
+        { id: 'env-remoteB', name: 'example-build', isLocal: false, reachable: true, error: null, agentCount: 1, workingCount: 0, projectCount: 2 },
+        { id: 'env-remoteA', name: 'example-remote', isLocal: false, reachable: true, error: null, agentCount: 0, workingCount: 0, projectCount: 1 }
       ],
       repos: [
         {
           // Overlaps with local Host API proj-alpha by normalized path -> must deduplicate cleanly
           repoId: 'proj-alpha',
           displayName: 'Alpha Web',
-          path: '/Users/dev/code/alpha',
+          path: '/example/dev/code/alpha',
           kind: 'git',
           hostId: 'local',
           hostLabel: '本机',
           isRemote: false
         },
         {
-          repoId: 'repo-roboserve-local',
-          displayName: 'roboserve',
-          path: '/Users/dev/code/roboserve',
+          repoId: 'repo-exampleapp-local',
+          displayName: 'exampleapp',
+          path: '/example/dev/code/exampleapp',
           kind: 'folder',
           hostId: 'local',
           hostLabel: '本机',
           isRemote: false
         },
         {
-          repoId: 'repo-b300-noca',
-          displayName: 'roboserve-noca-8700',
-          path: '/root/workspace/roboserve-noca-8700',
+          repoId: 'repo-remoteB-preview',
+          displayName: 'exampleapp-preview',
+          path: '/example/workspace/exampleapp-preview',
           kind: 'folder',
-          hostId: 'env-b300',
-          hostLabel: 'b300-lck',
+          hostId: 'env-remoteB',
+          hostLabel: 'example-build',
           isRemote: true
         },
         {
           // 0-conversation remote project!
-          repoId: 'repo-b300-dev',
-          displayName: 'b300-develop',
-          path: '/home/lichangkang/b300-develop',
+          repoId: 'repo-remoteB-dev',
+          displayName: 'remoteB-develop',
+          path: '/example/remote/remoteB-develop',
           kind: 'folder',
-          hostId: 'env-b300',
-          hostLabel: 'b300-lck',
+          hostId: 'env-remoteB',
+          hostLabel: 'example-build',
           isRemote: true
         },
         {
-          // Same displayName as local `roboserve` on another host -> both kept with multi-host hostNames!
-          repoId: 'repo-h800-roboserve',
-          displayName: 'roboserve',
-          path: '/home/lichangkang/roboserve',
+          // Same displayName as local `exampleapp` on another host -> both kept with multi-host hostNames!
+          repoId: 'repo-remoteA-exampleapp',
+          displayName: 'exampleapp',
+          path: '/example/remote/exampleapp',
           kind: 'git',
-          hostId: 'env-h800',
-          hostLabel: 'h800-lck',
+          hostId: 'env-remoteA',
+          hostLabel: 'example-remote',
           isRemote: true
         }
       ],
       agents: [
         {
-          key: 'cli:env-b300:sess-b300-idle',
-          hostId: 'env-b300',
-          hostName: 'b300-lck',
+          key: 'cli:env-remoteB:sess-remoteB-idle',
+          hostId: 'env-remoteB',
+          hostName: 'example-build',
           isRemote: true,
-          worktreeId: 'repo-b300-noca::/root/workspace/roboserve-noca-8700',
-          repoId: 'repo-b300-noca',
-          repoName: 'roboserve-noca-8700',
-          workspaceName: 'roboserve-noca-8700',
+          worktreeId: 'repo-remoteB-preview::/example/workspace/exampleapp-preview',
+          repoId: 'repo-remoteB-preview',
+          repoName: 'exampleapp-preview',
+          workspaceName: 'exampleapp-preview',
           workspaceKind: 'worktree',
-          path: '/root/workspace/roboserve-noca-8700',
+          path: '/example/workspace/exampleapp-preview',
           branch: null,
           botName: null,
-          paneKey: 'structured-agent-session-8821ea77',
+          paneKey: 'structured-agent-session-abcd0001',
           terminalId: null,
           terminalHandle: null,
-          sessionId: '8821ea77',
+          sessionId: 'abcd0001',
           agent: 'antigravity',
-          title: '核对 B300 8772 部署与算法文档对齐',
+          title: '核对示例项目部署文档',
           taskTitle: null,
-          alternateTitles: ['核对 B300 8772 部署与算法文档对齐'],
+          alternateTitles: ['核对示例项目部署文档'],
           state: 'idle',
           outcome: 'success',
           startedAt: NOW - 120_000,
           updatedAt: NOW - 30_000,
           unread: false,
-          lastAsked: '怎么training free的只跑4步去噪？',
-          lastSaid: '推理时可以直接将 ODE 步数改为 4 步。',
+          lastAsked: '怎样为报表启用分页功能？',
+          lastSaid: '打开报表设置后切换分页选项。',
           toolName: null,
           toolInputSummary: null
         }
@@ -1644,7 +1782,7 @@ test('v0.3.1: merges local and remote CLI repos into hostProjects & projects, pr
   const worker = await mountWorker(main, { host })
   const snapshot = await worker.request('monitor.getSnapshot', { forceRefresh: true })
 
-  // hostProjects contains local Host API (Alpha Web, Beta API) + local CLI (roboserve, deduped Alpha Web) + remote CLI (roboserve-noca-8700, b300-develop, h800 roboserve) = 6 entries
+  // hostProjects contains local Host API (Alpha Web, Beta API) + local CLI (exampleapp, deduped Alpha Web) + remote CLI (exampleapp-preview, remoteB-develop, remoteA exampleapp) = 6 entries
   const hostProjects = snapshot.hostProjects ?? []
   assert.equal(hostProjects.length, 6)
   assert.equal(
@@ -1652,49 +1790,49 @@ test('v0.3.1: merges local and remote CLI repos into hostProjects & projects, pr
     1
   )
 
-  // Empty remote project b300-develop is retained in both hostProjects and projects
-  const b300Dev = snapshot.projects.find((p) => p.name === 'b300-develop')
-  assert.ok(b300Dev)
-  assert.equal(b300Dev.hostId, 'env-b300')
-  assert.equal(b300Dev.hostName, 'b300-lck')
-  assert.equal(b300Dev.isRemote, true)
-  assert.deepEqual(b300Dev.hostNames, ['b300-lck'])
+  // Empty remote project remoteB-develop is retained in both hostProjects and projects
+  const remoteBDev = snapshot.projects.find((p) => p.name === 'remoteB-develop')
+  assert.ok(remoteBDev)
+  assert.equal(remoteBDev.hostId, 'env-remoteB')
+  assert.equal(remoteBDev.hostName, 'example-build')
+  assert.equal(remoteBDev.isRemote, true)
+  assert.deepEqual(remoteBDev.hostNames, ['example-build'])
 
-  // Shared project name `roboserve` records both hosts in hostNames
-  const roboserveProjects = snapshot.projects.filter((p) => p.name === 'roboserve')
-  assert.equal(roboserveProjects.length, 2)
-  assert.ok(roboserveProjects[0].hostNames?.includes('本机'))
-  assert.ok(roboserveProjects[0].hostNames?.includes('h800-lck'))
+  // Shared project name `exampleapp` records both hosts in hostNames
+  const exampleappProjects = snapshot.projects.filter((p) => p.name === 'exampleapp')
+  assert.equal(exampleappProjects.length, 2)
+  assert.ok(exampleappProjects[0].hostNames?.includes('本机'))
+  assert.ok(exampleappProjects[0].hostNames?.includes('example-remote'))
 
   // HostStatus.projectCount accurately reflects merged project counts
   assert.equal(snapshot.hosts.find((h) => h.name === '本机')?.projectCount, 3)
-  assert.equal(snapshot.hosts.find((h) => h.name === 'b300-lck')?.projectCount, 2)
-  assert.equal(snapshot.hosts.find((h) => h.name === 'h800-lck')?.projectCount, 1)
+  assert.equal(snapshot.hosts.find((h) => h.name === 'example-build')?.projectCount, 2)
+  assert.equal(snapshot.hosts.find((h) => h.name === 'example-remote')?.projectCount, 1)
 
   // Remote idle task binds to canonical remote projectId
-  const b300Task = snapshot.tasks.find((t) => t.sessionId === '8821ea77')
-  assert.ok(b300Task)
-  assert.equal(b300Task.projectId, 'env-b300:repo-b300-noca')
-  assert.equal(b300Task.projectName, 'roboserve-noca-8700')
-  assert.equal(b300Task.state, 'idle')
+  const remoteBTask = snapshot.tasks.find((t) => t.sessionId === 'abcd0001')
+  assert.ok(remoteBTask)
+  assert.equal(remoteBTask.projectId, 'env-remoteB:repo-remoteB-preview')
+  assert.equal(remoteBTask.projectName, 'exampleapp-preview')
+  assert.equal(remoteBTask.state, 'idle')
 
   await worker.deactivate()
 })
 
 test('real Bot source mapping, local worktree with a Bot owner, remote routing and re-entry', async () => {
   const local = parseWorktreePsResult({ worktrees: [
-    { workspaceKind: 'folder-workspace', bot: 'Leeonn', botHome: true, worktreeId: 'folder:cli',
-      path: '/Users/dev/code/alpha/', agents: [{ orcaSessionId: 'bot-chat' }] },
-    { bot: 'Workerr', worktreeId: 'ws-beta-hotfix', repo: 'Beta', displayName: 'beta-hotfix',
+    { workspaceKind: 'folder-workspace', bot: 'ExampleBot', botHome: true, worktreeId: 'folder:cli',
+      path: '/example/dev/code/alpha/', agents: [{ orcaSessionId: 'bot-chat' }] },
+    { bot: 'HelperBot', worktreeId: 'ws-beta-hotfix', repo: 'Beta', displayName: 'beta-hotfix',
       agents: [{ orcaSessionId: 'repo-chat', conversationName: 'Specific' }] }
   ] }, { id: 'local', name: '本机', isRemote: false }, NOW)
   const remote = parseWorktreePsResult({ worktrees: [
-    { worktreeId: 'remote-dev', repo: 'h800-develop', displayName: 'develop',
+    { worktreeId: 'remote-dev', repo: 'remoteA-develop', displayName: 'develop',
       agents: [{ orcaSessionId: 'remote-chat', conversationName: 'Specific' }] }
-  ] }, { id: 'env', name: 'h800-lck', isRemote: true }, NOW)
+  ] }, { id: 'env', name: 'example-remote', isRemote: true }, NOW)
   const calls: string[] = []
   const collector = emptyCliCollector({
-    hosts: [{ id: 'env', name: 'h800-lck', isLocal: false, reachable: true, error: null, agentCount: 1, workingCount: 0 }],
+    hosts: [{ id: 'env', name: 'example-remote', isLocal: false, reachable: true, error: null, agentCount: 1, workingCount: 0 }],
     agents: [...local, ...remote]
   })
   setOrcaCliCollectorOverride({
@@ -1723,7 +1861,7 @@ test('real Bot source mapping, local worktree with a Bot owner, remote routing a
   assert.equal((await first).ok, true)
   assert.equal((await second).ok, false)
   assert.equal(calls.length, 1)
-  const closed = { sourceBot: 'Leeonn', sessionId: 'closed' }
+  const closed = { sourceBot: 'ExampleBot', sessionId: 'closed' }
   assert.equal((await worker.request('monitor.focusTask', closed)).canReopen, true)
   assert.equal((await worker.request('monitor.focusTask', { ...closed, reopen: true })).ok, true)
   await worker.request('monitor.focusTask', { ...closed, sessionId: 'gone' })
@@ -1731,7 +1869,7 @@ test('real Bot source mapping, local worktree with a Bot owner, remote routing a
   await worker.request('monitor.focusTask', {
     workspaceId: 'remote-dev', hostId: 'runtime:env', sessionId: 'remote-chat', isRemote: true
   })
-  assert.deepEqual(calls, ['Leeonn/bot-chat', 'Leeonn/closed', 'Leeonn/closed', 'Leeonn/gone',
+  assert.deepEqual(calls, ['ExampleBot/bot-chat', 'ExampleBot/closed', 'ExampleBot/closed', 'ExampleBot/gone',
     'local/ws-beta-hotfix/Specific', 'env/remote-dev/Specific'])
   assert.deepEqual(host.callsOf('workspace.open'), [{ workspaceId: 'ws-alpha-main' }, { workspaceId: 'ws-beta-hotfix' }])
   await worker.deactivate()
@@ -1761,7 +1899,7 @@ test('workspace opened:false, permission errors, invalid clipboard values and CL
 
 test('list transitions retire stale active details, including late responses and equal timestamps', async () => {
   const original: BotItem = {
-    uid: 'follow-up', number: 108, botId: 'owner', botName: 'Leeonn', title: '发版',
+    uid: 'follow-up', number: 108, botId: 'owner', botName: 'ExampleBot', title: '发版',
     chatId: 'source', chatTitle: '来源', status: 'in_progress', question: null, waitReason: null,
     doneMeans: null, dispatchCount: 0, activeDispatchCount: 0, links: [],
     createdAt: NOW - 1000, updatedAt: NOW, closedAt: null

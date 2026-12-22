@@ -1,2 +1,3 @@
 node_modules/
 .orca/
+global-agent-monitor.local.json

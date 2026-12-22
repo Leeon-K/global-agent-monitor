@@ -77,14 +77,14 @@ test('strict relay host, trimmed credential, missing home and malformed files', 
     env: { ANTHROPIC_BASE_URL: url, ANTHROPIC_AUTH_TOKEN: auth }
   }))
   const good = 'https://api.ai-infer.com/v1/'
-  assert.equal(await relayConfig('/home/test', config(' ' + good + '\n', ' sample\n')), 'sample')
+  assert.equal(await relayConfig('/example/test', config(' ' + good + '\n', ' sample\n')), 'sample')
   for (const bad of ['http://api.ai-infer.com', good + 'redirect', 'https://api.ai-infer.com.evil', 'https://api.ai-infer.comv1']) {
-    await assert.rejects(relayConfig('/home/test', config(bad, 'sample')))
+    await assert.rejects(relayConfig('/example/test', config(bad, 'sample')))
   }
-  for (const bad of [' ', 'line\nbreak', 'a b']) await assert.rejects(relayConfig('/home/test', config(good, bad)))
+  for (const bad of [' ', 'line\nbreak', 'a b']) await assert.rejects(relayConfig('/example/test', config(good, bad)))
   await assert.rejects(relayConfig('', config(good, 'sample')))
-  await assert.rejects(relayConfig('/home/test', async () => { throw Error('missing') }), /relay unavailable/)
-  await assert.rejects(relayConfig('/home/test', async () => 'bad'), /relay unavailable/)
+  await assert.rejects(relayConfig('/example/test', async () => { throw Error('missing') }), /relay unavailable/)
+  await assert.rejects(relayConfig('/example/test', async () => 'bad'), /relay unavailable/)
 })
 
 test('single JSON in prose or fences accepts intermediate milestones but not global completion', () => {

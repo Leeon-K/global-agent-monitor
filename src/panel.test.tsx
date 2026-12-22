@@ -13,6 +13,40 @@ afterEach(async () => {
   }
 })
 
+test('conversation preview expands into separate subagent results, timing and a single plan', async () => {
+  const snapshot = sampleFullStackSnapshot()
+  const task = snapshot.tasks.find(t => t.id === 'terminal:t-alpha')!
+  task.conversation = {
+    sampledAt: NOW, partial: false, stale: false, agents: [
+      { id: 'one', title: 'Example Reviewer', status: 'completed', startedAt: NOW - 65000, settledAt: NOW,
+        updatedAt: NOW, summary: '通过 65 项测试' },
+      { id: 'two', title: 'Example Tester', status: 'in_progress', startedAt: NOW - 3000, settledAt: null,
+        updatedAt: NOW, summary: null }
+    ]
+  }
+  view = await mount(panel, { host: mockHost({ requests: { 'monitor.getSnapshot': () => snapshot } }) })
+  assert.ok(view.find({ text: /子 Agent · 1\/2 完成 · 运行中 Example Tester/ }))
+  assert.equal(view.find({ text: '通过 65 项测试' }), null)
+  await view.press({ testId: task.id + ':detail' })
+  assert.ok(view.find({ text: 'Example Reviewer' }))
+  assert.ok(view.find({ text: '通过 65 项测试' }))
+  assert.ok(view.find({ text: '1m 5s' }))
+  assert.equal(view.findAll({ text: /✅ 实测 CLI JSON/ }).length, 1)
+  task.conversation.stale = true
+  await view.post('monitor.snapshot', { ...snapshot })
+  assert.ok(view.find({ text: '上次采集' }))
+  task.conversation.partial = true
+  task.conversation.agents = []
+  task.progress = null
+  await view.post('monitor.snapshot', { ...snapshot })
+  assert.ok(view.find({text:'上次采集 · 仅显示部分记录'}))
+  assert.equal(view.find({text:'上次采集的步骤'}),null)
+  task.conversation.stale = task.conversation.partial = false
+  await view.post('monitor.snapshot', { ...snapshot })
+  assert.equal(view.find({text:'对话内子 Agent'}),null)
+  assert.deepEqual(view.errors,[])
+})
+
 function sampleFullStackSnapshot(): MonitorSnapshot {
   return {
     updatedAt: NOW,
@@ -20,12 +54,12 @@ function sampleFullStackSnapshot(): MonitorSnapshot {
     focusedWorkspaceId: 'ws-alpha',
     hosts: [
       { id: 'local', name: '本机', isLocal: true, reachable: true, error: null, agentCount: 3, workingCount: 1 },
-      { id: 'env-h800', name: 'h800-lck', isLocal: false, reachable: true, error: null, agentCount: 1, workingCount: 1 },
-      { id: 'env-baige', name: 'baige-h100x2', isLocal: false, reachable: false, error: '远端离线或不可达', agentCount: 0, workingCount: 0 }
+      { id: 'env-remoteA', name: 'example-remote', isLocal: false, reachable: true, error: null, agentCount: 1, workingCount: 1 },
+      { id: 'env-offlineNode', name: 'example-offline', isLocal: false, reachable: false, error: '远端离线或不可达', agentCount: 0, workingCount: 0 }
     ],
     projects: [
-      { id: 'p-alpha', name: 'Alpha Web', kind: 'git', hostId: 'local', path: '/Users/dev/alpha', hidden: false },
-      { id: 'p-beta', name: 'Beta API', kind: 'git', hostId: 'local', path: '/Users/dev/beta', hidden: false }
+      { id: 'p-alpha', name: 'Alpha Web', kind: 'git', hostId: 'local', path: '/example/dev/alpha', hidden: false },
+      { id: 'p-beta', name: 'Beta API', kind: 'git', hostId: 'local', path: '/example/dev/beta', hidden: false }
     ],
     workspaces: [
       {
@@ -34,7 +68,7 @@ function sampleFullStackSnapshot(): MonitorSnapshot {
         name: 'alpha-feat',
         projectId: 'p-alpha',
         projectName: 'Alpha Web',
-        path: '/Users/dev/alpha-wt/feat',
+        path: '/example/dev/alpha-wt/feat',
         branch: 'feat/dashboard',
         hostId: 'local',
         focused: true,
@@ -152,17 +186,17 @@ function sampleFullStackSnapshot(): MonitorSnapshot {
         toolBreakdown: { read: 4, edit: 3, command: 2, other: 1, total: 10 }
       },
       {
-        id: 'cli:env-h800:sess-remote',
+        id: 'cli:env-remoteA:sess-remote',
         source: 'cli',
-        workspaceId: 'wt-h800',
+        workspaceId: 'wt-remoteA',
         workspaceName: 'staging',
         workspaceKind: 'worktree',
         projectId: null,
-        projectName: 'RoboServe',
-        branch: 'perf/h3',
-        pathShort: '~/h800-develop/RoboServe',
-        hostId: 'env-h800',
-        hostName: 'h800-lck',
+        projectName: 'ExampleApp',
+        branch: 'perf/example',
+        pathShort: '~/remoteA-develop/ExampleApp',
+        hostId: 'env-remoteA',
+        hostName: 'example-remote',
         isRemote: true,
         botName: null,
         terminalId: null,
@@ -170,8 +204,8 @@ function sampleFullStackSnapshot(): MonitorSnapshot {
         paneKey: 'p-remote',
         sessionId: 'sess-remote',
         agent: 'antigravity',
-        title: '双 H800 并行加载压测',
-        taskTitle: '双 H800 并行加载压测',
+        title: '批量导入性能测试',
+        taskTitle: '批量导入性能测试',
         state: 'working',
         outcome: null,
         startedAt: NOW - 300_000,
@@ -185,7 +219,7 @@ function sampleFullStackSnapshot(): MonitorSnapshot {
         canResume: false,
         messageCount: null,
         totalTokens: null,
-        lastAsked: '对比双 H800 权重并行加载耗时',
+        lastAsked: '比较文件批量加载耗时',
         lastSaid: null,
         latestTool: null,
         progress: null,
@@ -194,23 +228,23 @@ function sampleFullStackSnapshot(): MonitorSnapshot {
       {
         id: 'cli:local:sess-idle-unread',
         source: 'cli',
-        workspaceId: 'folder:workerr',
-        workspaceName: 'Workerr',
+        workspaceId: 'folder:helperbot',
+        workspaceName: 'HelperBot',
         workspaceKind: 'folder',
         projectId: null,
         projectName: 'Bots',
         branch: null,
-        pathShort: '~/.orca/bots/workerr',
+        pathShort: '~/.orca/bots/helperbot',
         hostId: 'local',
         hostName: '本机',
         isRemote: false,
-        botName: 'Workerr',
+        botName: 'HelperBot',
         terminalId: null,
         terminalTitle: null,
         paneKey: 'p-idle',
         sessionId: 'sess-idle-unread',
         agent: 'antigravity',
-        title: 'B300 与 B30Z 架构参数对比',
+        title: '两种示例配置对比',
         taskTitle: null,
         state: 'idle',
         outcome: 'success',
@@ -225,8 +259,8 @@ function sampleFullStackSnapshot(): MonitorSnapshot {
         canResume: false,
         messageCount: null,
         totalTokens: null,
-        lastAsked: '对比 B300 与 B30Z 的关键参数',
-        lastSaid: '已完成参数对比，FP4 算力与 HBM 带宽差异如下。',
+        lastAsked: '对比示例配置参数',
+        lastSaid: '已完成参数对比，差异如下。',
         latestTool: null,
         progress: null,
         toolBreakdown: null
@@ -276,12 +310,12 @@ function sampleFullStackSnapshot(): MonitorSnapshot {
       {
         uid: 'item-needs',
         number: 101,
-        botId: 'b-leeonn',
-        botName: 'Leeonn',
-        title: '决策是否启用 FP8 默认分支',
+        botId: 'b-examplebot',
+        botName: 'ExampleBot',
+        title: '决策是否启用新版报表',
         status: 'needs_you',
-        doneMeans: '主人确认质量指标后上线',
-        question: '延迟降低 38%，PSNR 降 0.1dB，是否批准？',
+        doneMeans: '用户确认质量指标后上线',
+        question: '示例测试已通过，报表已生成，是否批准？',
         waitReason: null,
         chatTitle: 'Home',
         dispatchCount: 1,
@@ -294,14 +328,14 @@ function sampleFullStackSnapshot(): MonitorSnapshot {
       {
         uid: 'item-prog',
         number: 99,
-        botId: 'b-workerr',
-        botName: 'Workerr',
-        title: '开发 exp1-fk50 推理引擎',
+        botId: 'b-helperbot',
+        botName: 'HelperBot',
+        title: '开发示例导出工具',
         status: 'in_progress',
-        doneMeans: '完成 PyTorch 基线与无损等价验证',
+        doneMeans: '完成示例导出验证',
         question: null,
         waitReason: null,
-        chatTitle: 'auto-engine',
+        chatTitle: 'example-export',
         dispatchCount: 2,
         activeDispatchCount: 1,
         links: [],
@@ -312,8 +346,8 @@ function sampleFullStackSnapshot(): MonitorSnapshot {
       {
         uid: 'item-done',
         number: 98,
-        botId: 'b-leeonn',
-        botName: 'Leeonn',
+        botId: 'b-examplebot',
+        botName: 'ExampleBot',
         title: '交付 v0.1 插件',
         status: 'done',
         doneMeans: '通过 validate/test/check',
@@ -499,11 +533,11 @@ test('defaults to 监控中 tab with progress bars, collapsible steps, stall bad
   assert.ok(view.find({ text: '在线 2/3' }))
   assert.equal(view.find({ text: '未读 / 空闲' }), null)
   await view.press({ testId: 'monitor:hosts' })
-  assert.ok(view.find({ text: 'baige-h100x2' }))
+  assert.ok(view.find({ text: 'example-offline' }))
   assert.ok(view.find({ text: '暂不可达' }))
   await view.press({ testId: 'monitor:hosts' })
-  assert.ok(view.find({ text: '决策是否启用 FP8 默认分支' }))
-  assert.ok(view.find({ text: /PSNR 降 0\.1dB/ }))
+  assert.ok(view.find({ text: '决策是否启用新版报表' }))
+  assert.ok(view.find({ text: /报表已生成/ }))
   assert.ok(view.find({ text: '等待审批执行 SQL 迁移' }))
 
   // Determinate progress bar + current step + expandable Collapsible checklist
@@ -520,33 +554,33 @@ test('defaults to 监控中 tab with progress bars, collapsible steps, stall bad
 
   assert.ok(view.find({ text: '静默较久' }))
   assert.equal(view.find({ text: /本轮工具：读 2 · 改 1 · 命令 4/ }), null)
-  await view.press({ testId: 'cli:env-h800:sess-remote:detail' })
+  await view.press({ testId: 'cli:env-remoteA:sess-remote:detail' })
   assert.ok(view.find({ text: /本轮工具：读 2 · 改 1 · 命令 4/ }))
-  assert.equal(view.find({ text: 'B300 与 B30Z 架构参数对比' }), null)
+  assert.equal(view.find({ text: '两种示例配置对比' }), null)
   await view.press({ testId: 'monitor:browse' })
-  assert.ok(view.find({ text: 'B300 与 B30Z 架构参数对比' }))
+  assert.ok(view.find({ text: '两种示例配置对比' }))
   assert.ok(view.find({ text: '空闲待命' }))
   assert.equal(view.find({ text: /最新回复：已完成参数对比/ }), null)
   await view.press({ testId: 'monitor:browse' })
 
   // Click remote focus button -> graceful message shown in feedback callout
-  await view.press({ testId: 'cli:env-h800:sess-remote:focus' })
-  assert.ok(view.find({ text: /远端主机「h800-lck」/ }))
+  await view.press({ testId: 'cli:env-remoteA:sess-remote:focus' })
+  assert.ok(view.find({ text: /远端主机「example-remote」/ }))
 
   // Switch to 任务卡 tab & filter by Bot
   await view.select({ label: '状态视图' }, 'tasks')
-  assert.ok(view.find({ text: '开发 exp1-fk50 推理引擎' }))
+  assert.ok(view.find({ text: '开发示例导出工具' }))
   assert.ok(view.find({ text: '已结项' }))
   await view.press({ testId: 'monitor:filter' })
-  await view.select({ label: '按 Bot 筛选' }, 'Workerr')
-  assert.ok(view.find({ text: '开发 exp1-fk50 推理引擎' }))
+  await view.select({ label: '按 Bot 筛选' }, 'HelperBot')
+  assert.ok(view.find({ text: '开发示例导出工具' }))
   assert.equal(view.find({ text: '交付 v0.1 插件' }), null)
   await view.select({ label: '按 Bot 筛选' }, '__all__')
 
-  // Switch to 全机 Agent tab & filter by host h800-lck
+  // Switch to 全机 Agent tab & filter by host example-remote
   await view.select({ label: '状态视图' }, 'agents')
-  await view.select({ label: '按主机筛选' }, 'h800-lck')
-  assert.ok(view.find({ text: '双 H800 并行加载压测' }))
+  await view.select({ label: '按主机筛选' }, 'example-remote')
+  assert.ok(view.find({ text: '批量导入性能测试' }))
   assert.equal(view.find({ text: '重构任务总览组件' }), null)
   await view.select({ label: '按主机筛选' }, '__all__')
 
@@ -598,8 +632,8 @@ test('renders empty state and CLI degradation notice cleanly, and reacts to push
 
 test('regression #3: deduplicates identical workspaceName and branch in card subtitle', async () => {
   assert.equal(
-    joinUniqueMetaParts(['global-agent-monitor', 'main', 'main', '~/Desktop/coding/global-agent-monitor']),
-    'global-agent-monitor · main · ~/Desktop/coding/global-agent-monitor'
+    joinUniqueMetaParts(['example-monitor', 'main', 'main', '~/example/projects/example-monitor']),
+    'example-monitor · main · ~/example/projects/example-monitor'
   )
 
   const base = sampleFullStackSnapshot()
@@ -609,10 +643,10 @@ test('regression #3: deduplicates identical workspaceName and branch in card sub
       {
         ...base.tasks[1],
         id: 'terminal:t-dedup-branch',
-        projectName: 'global-agent-monitor',
+        projectName: 'example-monitor',
         workspaceName: 'main',
         branch: 'main',
-        pathShort: '~/Desktop/coding/global-agent-monitor',
+        pathShort: '~/example/projects/example-monitor',
         title: '验证副标题分支名去重'
       }
     ]
@@ -625,9 +659,9 @@ test('regression #3: deduplicates identical workspaceName and branch in card sub
   })
 
   view = await mount(panel, { host })
-  assert.equal(view.find({ text: /~\/Desktop/ }), null)
+  assert.equal(view.find({ text: /~\/example\/projects/ }), null)
   await view.press({ testId: 'terminal:t-dedup-branch:detail' })
-  assert.ok(view.find({ text: 'global-agent-monitor · main · ~/Desktop/coding/global-agent-monitor' }))
+  assert.ok(view.find({ text: 'example-monitor · main · ~/example/projects/example-monitor' }))
   assert.equal(view.find({ text: /main · main/ }), null)
 
   assert.deepEqual(view.errors, [])
@@ -646,16 +680,16 @@ test('v0.3: renders Bot task card progress bars, opens dedicated task detail pag
       {
         uid: 'item-100',
         number: 100,
-        botId: 'b-leeonn',
-        botName: 'Leeonn',
-        title: '升级全局 Agent 总览至 v0.3',
+        botId: 'b-examplebot',
+        botName: 'ExampleBot',
+        title: '升级示例应用至新版',
         status: 'in_progress',
         doneMeans: '完成任务卡进度条、独立详情页、跳转对话与打开工作区',
         question: null,
         waitReason: null,
-        chatId: '47cce41b-f94a-42da-9e66-2ab68a81691a',
-        chatHandle: 'orca_session_id:47cce41b-f94a-42da-9e66-2ab68a81691a',
-        chatTitle: 'Compare Deepseek Harness And Orca',
+        chatId: '00000000-0000-4000-8000-000000000022',
+        chatHandle: 'orca_session_id:00000000-0000-4000-8000-000000000022',
+        chatTitle: 'Compare Example API Versions',
         workspaceId: 'ws-alpha',
         workspaceName: 'alpha-feat',
         workspaceHostId: 'local',
@@ -699,8 +733,8 @@ test('v0.3: renders Bot task card progress bars, opens dedicated task detail pag
       {
         uid: 'item-cancelled',
         number: 95,
-        botId: 'b-leeonn',
-        botName: 'Leeonn',
+        botId: 'b-examplebot',
+        botName: 'ExampleBot',
         title: '已取消的旧方案',
         status: 'cancelled',
         doneMeans: null,
@@ -742,7 +776,7 @@ test('v0.3: renders Bot task card progress bars, opens dedicated task detail pag
     fromCache: false,
     fetchedAt: NOW,
     item: snapshot.botItems[0],
-    fullDescription: '主人要求给每张任务卡加进度条，并提供每个任务的独立详情页与一键跳转能力。',
+    fullDescription: '用户要求给每张任务卡加进度条，并提供每个任务的独立详情页与一键跳转能力。',
     fullDoneMeans: '完成任务卡进度条、独立详情页、跳转对话与打开工作区，并通过全部校验。',
     fullQuestion: null,
     questionOptions: [],
@@ -753,7 +787,7 @@ test('v0.3: renders Bot task card progress bars, opens dedicated task detail pag
         id: 'ev-2',
         kind: 'commented',
         actorKind: 'bot',
-        actorName: 'Leeonn',
+        actorName: 'ExampleBot',
         summary: '进展备注',
         body: '已将跳转对话和打开工作区需求一并纳入 v0.3.0。',
         at: NOW - 2_000
@@ -762,7 +796,7 @@ test('v0.3: renders Bot task card progress bars, opens dedicated task detail pag
         id: 'ev-1',
         kind: 'made',
         actorKind: 'bot',
-        actorName: 'Leeonn',
+        actorName: 'ExampleBot',
         summary: '创建任务卡',
         body: null,
         at: NOW - 120_000
@@ -833,31 +867,31 @@ test('v0.3: renders Bot task card progress bars, opens dedicated task detail pag
         }
         return {
           ok: true, workspaceOpened: true, terminalFocused: false,
-          message: '已跳转到 Leeonn 的对话'
+          message: '已跳转到 ExampleBot 的对话'
         }
       }
     }
   })
 
   view = await mount(panel, { host })
-  assert.equal(view.find({ text: '升级全局 Agent 总览至 v0.3' }), null)
+  assert.equal(view.find({ text: '升级示例应用至新版' }), null)
   await view.press({ testId: 'monitor:filter' })
-  await view.type({ label: '搜索任务' }, '升级全局')
-  assert.ok(view.find({ text: '升级全局 Agent 总览至 v0.3' }))
+  await view.type({ label: '搜索任务' }, '升级示例')
+  assert.ok(view.find({ text: '升级示例应用至新版' }))
   await view.press({ testId: 'monitor:filter' })
-  assert.equal(view.find({ text: '升级全局 Agent 总览至 v0.3' }), null)
+  assert.equal(view.find({ text: '升级示例应用至新版' }), null)
   await view.toggle({ testId: 'monitor:followups' })
-  assert.ok(view.find({ text: '升级全局 Agent 总览至 v0.3' }))
+  assert.ok(view.find({ text: '升级示例应用至新版' }))
   assert.ok(view.find({ text: '构建独立任务详情页' }))
   await view.press({ testId: 'mon-active-bot:item-100:chat' })
   assert.equal(focusCalls.length, 1)
-  assert.equal(focusCalls[0].sourceBot, 'Leeonn')
+  assert.equal(focusCalls[0].sourceBot, 'ExampleBot')
   assert.equal(focusCalls[0].sessionId, snapshot.botItems[0].chatId)
   assert.equal(focusCalls[0].workspaceId, null)
   assert.equal(focusCalls[0].terminalHandle, null)
   assert.equal(focusCalls[0].reopen, false)
   assert.equal(detailCalls.length, 0)
-  assert.ok(view.find({ text: '已跳转到 Leeonn 的对话' }))
+  assert.ok(view.find({ text: '已跳转到 ExampleBot 的对话' }))
   assert.equal(view.find({ testId: 'mon-active-bot:item-100:workspace' }), null)
   await view.select({ label: '状态视图' }, 'tasks')
   assert.ok(view.find({ text: '已取消的旧方案' }))
@@ -869,23 +903,39 @@ test('v0.3: renders Bot task card progress bars, opens dedicated task detail pag
   await view.press({ testId: 'tab-bot:item-100:detail' })
   assert.equal(detailCalls.length, 1)
   assert.equal(detailCalls[0].number, 100)
-  assert.equal(detailCalls[0].botName, 'Leeonn')
+  assert.equal(detailCalls[0].botName, 'ExampleBot')
 
   assert.ok(view.find({ text: '代办项清单' }))
   assert.ok(view.find({ text: '✅ 实测 item show JSON' }))
   assert.ok(view.find({ text: '🔄 构建独立任务详情页' }))
   assert.ok(view.find({ text: '⏳ 运行全量单测与 check' }))
-  assert.ok(view.find({ text: /主人要求给每张任务卡加进度条/ }))
+  assert.ok(view.find({ text: /用户要求给每张任务卡加进度条/ }))
   assert.ok(view.find({ text: '关联活跃 Agent' }))
   assert.ok(view.find({ text: '完整进展时间线' }))
   assert.ok(view.find({ text: /已将跳转对话和打开工作区需求一并纳入 v0\.3\.0/ }))
 
   await view.press({ testId: 'detail:jump-chat' })
   assert.deepEqual(focusCalls[1], focusCalls[0])
-  assert.ok(view.find({ text: /已跳转到 Leeonn 的对话/ }))
+  assert.ok(view.find({ text: /已跳转到 ExampleBot 的对话/ }))
   await view.press({ testId: 'detail:open-workspace' })
   assert.equal(focusCalls.length, 3)
   assert.equal(focusCalls[2].preferWorkspace, true)
+
+  const updated = sampleFullStackSnapshot()
+  updated.botItems = snapshot.botItems
+  const moved = updated.tasks.find(t => t.id === 'terminal:t-alpha')!
+  moved.id = 'cli:local:sess-alpha'
+  moved.conversation = {
+    sampledAt: NOW, partial: false, stale: false,
+    agents: [{ id: 'new', title: '异步子任务', status: 'unknown', summary: null,
+      startedAt: null, settledAt: null, updatedAt: NOW }]
+  }
+  await view.post('monitor.snapshot', updated)
+  assert.ok(view.find({ text: '异步子任务' }))
+  assert.ok(view.find({ text: '无法核实' }))
+  delete moved.conversation
+  await view.post('monitor.snapshot', { ...updated })
+  assert.equal(view.find({ text: '异步子任务' }), null)
 
   // 7. Click "← 返回总览" -> returns cleanly to the previous 'tasks' tab!
   await view.press({ testId: 'detail:back' })
@@ -902,17 +952,17 @@ test('v0.3.1: 监控中 renders host-grouped remote projects (including 0-conver
   const manyLocalChats = Array.from({ length: 10 }, (_, idx) => ({
     id: `cli:local:bot-chat-${idx + 1}`,
     source: 'cli' as const,
-    workspaceId: 'folder:workerr',
-    workspaceName: 'Workerr',
+    workspaceId: 'folder:helperbot',
+    workspaceName: 'HelperBot',
     workspaceKind: 'folder' as const,
     projectId: null,
     projectName: 'Bots',
     branch: null,
-    pathShort: '~/.orca/bots/workerr',
+    pathShort: '~/.orca/bots/helperbot',
     hostId: 'local',
     hostName: '本机',
     isRemote: false,
-    botName: 'Workerr',
+    botName: 'HelperBot',
     terminalId: null,
     terminalHandle: null,
     terminalTitle: null,
@@ -947,36 +997,36 @@ test('v0.3.1: 监控中 renders host-grouped remote projects (including 0-conver
     focusedWorkspaceId: 'ws-local-monitor',
     hosts: [
       { id: 'local', name: '本机', isLocal: true, reachable: true, error: null, agentCount: 10, workingCount: 0, projectCount: 1 },
-      { id: 'env-b300', name: 'b300-lck', isLocal: false, reachable: true, error: null, agentCount: 1, workingCount: 0, projectCount: 2 },
-      { id: 'env-empty', name: 'baidu-infra-h800-00', isLocal: false, reachable: true, error: null, agentCount: 0, workingCount: 0, projectCount: 0 },
-      { id: 'env-offline', name: 'baige-h100x2', isLocal: false, reachable: false, error: '远端离线或不可达', agentCount: 0, workingCount: 0, projectCount: 0 }
+      { id: 'env-remoteB', name: 'example-build', isLocal: false, reachable: true, error: null, agentCount: 1, workingCount: 0, projectCount: 2 },
+      { id: 'env-empty', name: 'example-empty', isLocal: false, reachable: true, error: null, agentCount: 0, workingCount: 0, projectCount: 0 },
+      { id: 'env-offline', name: 'example-offline', isLocal: false, reachable: false, error: '远端离线或不可达', agentCount: 0, workingCount: 0, projectCount: 0 }
     ],
     hostProjects: [
       {
-        id: 'env-b300:repo-noca',
-        repoId: 'repo-noca',
-        displayName: 'roboserve-noca-8700',
-        path: '/root/workspace/roboserve-noca-8700',
+        id: 'env-remoteB:repo-preview',
+        repoId: 'repo-preview',
+        displayName: 'exampleapp-preview',
+        path: '/example/workspace/exampleapp-preview',
         kind: 'folder',
-        hostId: 'env-b300',
-        hostLabel: 'b300-lck',
+        hostId: 'env-remoteB',
+        hostLabel: 'example-build',
         isRemote: true
       },
       {
-        id: 'env-b300:repo-b300-dev',
-        repoId: 'repo-b300-dev',
-        displayName: 'b300-develop',
-        path: '/home/lichangkang/b300-develop',
+        id: 'env-remoteB:repo-remoteB-dev',
+        repoId: 'repo-remoteB-dev',
+        displayName: 'remoteB-develop',
+        path: '/example/remote/remoteB-develop',
         kind: 'folder',
-        hostId: 'env-b300',
-        hostLabel: 'b300-lck',
+        hostId: 'env-remoteB',
+        hostLabel: 'example-build',
         isRemote: true
       },
       {
         id: 'local-monitor',
         repoId: 'local-monitor',
-        displayName: 'global-agent-monitor',
-        path: '/Users/leeon/Desktop/coding/global-agent-monitor',
+        displayName: 'example-monitor',
+        path: '/example/projects/example-monitor',
         kind: 'git',
         hostId: 'local',
         hostLabel: '本机',
@@ -985,65 +1035,65 @@ test('v0.3.1: 监控中 renders host-grouped remote projects (including 0-conver
     ],
     projects: [
       {
-        id: 'env-b300:repo-b300-dev',
-        name: 'b300-develop',
+        id: 'env-remoteB:repo-remoteB-dev',
+        name: 'remoteB-develop',
         kind: 'folder',
-        hostId: 'env-b300',
-        hostName: 'b300-lck',
+        hostId: 'env-remoteB',
+        hostName: 'example-build',
         isRemote: true,
-        hostIds: ['env-b300'],
-        hostNames: ['b300-lck'],
-        path: '/home/lichangkang/b300-develop',
+        hostIds: ['env-remoteB'],
+        hostNames: ['example-build'],
+        path: '/example/remote/remoteB-develop',
         hidden: false
       },
       {
         id: 'local-monitor',
-        name: 'global-agent-monitor',
+        name: 'example-monitor',
         kind: 'git',
         hostId: 'local',
         hostName: '本机',
         isRemote: false,
         hostIds: ['local'],
         hostNames: ['本机'],
-        path: '/Users/leeon/Desktop/coding/global-agent-monitor',
+        path: '/example/projects/example-monitor',
         hidden: false
       },
       {
-        id: 'env-b300:repo-noca',
-        name: 'roboserve-noca-8700',
+        id: 'env-remoteB:repo-preview',
+        name: 'exampleapp-preview',
         kind: 'folder',
-        hostId: 'env-b300',
-        hostName: 'b300-lck',
+        hostId: 'env-remoteB',
+        hostName: 'example-build',
         isRemote: true,
-        hostIds: ['env-b300'],
-        hostNames: ['b300-lck'],
-        path: '/root/workspace/roboserve-noca-8700',
+        hostIds: ['env-remoteB'],
+        hostNames: ['example-build'],
+        path: '/example/workspace/exampleapp-preview',
         hidden: false
       }
     ],
     workspaces: [],
     tasks: [
       {
-        id: 'cli:env-b300:sess-noca-idle',
+        id: 'cli:env-remoteB:sess-preview-idle',
         source: 'cli',
-        workspaceId: 'repo-noca::/root/workspace/roboserve-noca-8700',
-        workspaceName: 'roboserve-noca-8700',
+        workspaceId: 'repo-preview::/example/workspace/exampleapp-preview',
+        workspaceName: 'exampleapp-preview',
         workspaceKind: 'worktree',
-        projectId: 'env-b300:repo-noca',
-        projectName: 'roboserve-noca-8700',
+        projectId: 'env-remoteB:repo-preview',
+        projectName: 'exampleapp-preview',
         branch: null,
-        pathShort: '/root/workspace/roboserve-noca-8700',
-        hostId: 'env-b300',
-        hostName: 'b300-lck',
+        pathShort: '/example/workspace/exampleapp-preview',
+        hostId: 'env-remoteB',
+        hostName: 'example-build',
         isRemote: true,
         botName: null,
         terminalId: null,
         terminalHandle: null,
         terminalTitle: null,
-        paneKey: 'pane-noca',
-        sessionId: '8821ea77',
+        paneKey: 'pane-preview',
+        sessionId: 'abcd0001',
         agent: 'antigravity',
-        title: '核对 B300 8772 部署与算法文档对齐',
+        title: '核对示例项目部署文档',
         taskTitle: null,
         state: 'idle',
         outcome: 'success',
@@ -1058,8 +1108,8 @@ test('v0.3.1: 监控中 renders host-grouped remote projects (including 0-conver
         canResume: false,
         messageCount: null,
         totalTokens: null,
-        lastAsked: '怎么training free的只跑4步去噪？',
-        lastSaid: '推理时天然可以不重训直接把 ODE 步数改小到 4 步。',
+        lastAsked: '怎样为报表启用分页功能？',
+        lastSaid: '可以在报表设置里启用分页并保存。',
         latestTool: null,
         progress: null,
         toolBreakdown: null
@@ -1118,15 +1168,15 @@ test('v0.3.1: 监控中 renders host-grouped remote projects (including 0-conver
   })
 
   view = await mount(panel, { host })
-  assert.equal(view.find({ text: 'roboserve-noca-8700' }), null)
+  assert.equal(view.find({ text: 'exampleapp-preview' }), null)
   await view.press({ testId: 'monitor:browse' })
-  const b300Collapsible = view.find({ type: 'Collapsible', label: 'b300-lck（远端）' })
+  const remoteBCollapsible = view.find({ type: 'Collapsible', label: 'example-build（远端）' })
   const localCollapsible = view.find({ type: 'Collapsible', label: '本机' })
-  assert.ok(b300Collapsible)
+  assert.ok(remoteBCollapsible)
   assert.ok(localCollapsible)
-  assert.equal(b300Collapsible.props.title, 'b300-lck（远端）')
-  assert.equal(b300Collapsible.props.description, '2 项目 · 1 对话')
-  assert.equal(b300Collapsible.props.defaultOpen, true)
+  assert.equal(remoteBCollapsible.props.title, 'example-build（远端）')
+  assert.equal(remoteBCollapsible.props.description, '2 项目 · 1 对话')
+  assert.equal(remoteBCollapsible.props.defaultOpen, true)
   assert.equal(localCollapsible.props.title, '本机')
 
   // Verify remote devbox appears before local host in rendered tree
@@ -1136,7 +1186,7 @@ test('v0.3.1: 监控中 renders host-grouped remote projects (including 0-conver
     const n = node as { type?: string; props?: { title?: string }; children?: unknown[] }
     if (
       n.type === 'Collapsible' &&
-      (n.props?.title === 'b300-lck（远端）' || n.props?.title === '本机')
+      (n.props?.title === 'example-build（远端）' || n.props?.title === '本机')
     ) {
       renderedHostTitles.push(n.props.title)
     }
@@ -1145,18 +1195,18 @@ test('v0.3.1: 监控中 renders host-grouped remote projects (including 0-conver
     }
   }
   collectHostTitles(view.tree())
-  assert.deepEqual(renderedHostTitles, ['b300-lck（远端）', '本机'])
+  assert.deepEqual(renderedHostTitles, ['example-build（远端）', '本机'])
 
-  assert.ok(view.find({ text: 'roboserve-noca-8700' }))
-  assert.ok(view.find({ text: '核对 B300 8772 部署与算法文档对齐' }))
-  assert.equal(view.find({ text: /推理时天然可以不重训/ }), null)
-  await view.press({ testId: 'mon-conv:env-b300:cli:env-b300:sess-noca-idle:detail' })
-  assert.ok(view.find({ text: /推理时天然可以不重训直接把 ODE 步数改小到 4 步/ }))
-  assert.ok(view.find({ text: 'b300-develop' }))
+  assert.ok(view.find({ text: 'exampleapp-preview' }))
+  assert.ok(view.find({ text: '核对示例项目部署文档' }))
+  assert.equal(view.find({ text: /可以在报表设置里/ }), null)
+  await view.press({ testId: 'mon-conv:env-remoteB:cli:env-remoteB:sess-preview-idle:detail' })
+  assert.ok(view.find({ text: /可以在报表设置里启用分页并保存/ }))
+  assert.ok(view.find({ text: 'remoteB-develop' }))
   assert.ok(view.find({ text: '暂无对话' }))
 
   // 2. Empty online host is compacted into a single line
-  assert.ok(view.find({ text: /在线空主机：baidu-infra-h800-00（0 项目 · 0 对话）/ }))
+  assert.ok(view.find({ text: /在线空主机：example-empty（0 项目 · 0 对话）/ }))
 
   // 3. Single project with 10 chats shows first 6 directly and collapses remaining 4 into 展开其余 4 条
   assert.ok(view.find({ text: '本机巡检历史对话 #1' }))
@@ -1167,32 +1217,32 @@ test('v0.3.1: 监控中 renders host-grouped remote projects (including 0-conver
   assert.ok(view.find({ text: '本机巡检历史对话 #10' }))
 
   // 4. Jump-to-chat button works on remote idle conversation
-  await view.press({ testId: 'mon-conv:env-b300:cli:env-b300:sess-noca-idle:focus' })
+  await view.press({ testId: 'mon-conv:env-remoteB:cli:env-remoteB:sess-preview-idle:focus' })
   assert.equal(focusCalls.length, 1)
-  assert.equal(focusCalls[0].hostName, 'b300-lck')
+  assert.equal(focusCalls[0].hostName, 'example-build')
   assert.equal(focusCalls[0].terminalHandle, null)
-  assert.equal(focusCalls[0].sessionId, '8821ea77')
-  assert.ok(view.find({ text: /请在 b300-lck 下选择工作区/ }))
+  assert.equal(focusCalls[0].sessionId, 'abcd0001')
+  assert.ok(view.find({ text: /请在 example-build 下选择工作区/ }))
   await view.press({ testId: 'monitor:filter' })
 
-  // 5. Linked filtering: filter by remote host `b300-lck` -> hides local projects & chats
-  await view.select({ label: '按主机筛选' }, 'b300-lck')
-  assert.ok(view.find({ text: 'b300-develop' }))
-  assert.ok(view.find({ text: 'roboserve-noca-8700' }))
-  assert.equal(view.find({ text: 'global-agent-monitor' }), null)
+  // 5. Linked filtering: filter by remote host `example-build` -> hides local projects & chats
+  await view.select({ label: '按主机筛选' }, 'example-build')
+  assert.ok(view.find({ text: 'remoteB-develop' }))
+  assert.ok(view.find({ text: 'exampleapp-preview' }))
+  assert.equal(view.find({ text: 'example-monitor' }), null)
   assert.equal(view.find({ text: '本机巡检历史对话 #1' }), null)
 
-  // 6. Filter by 0-conversation remote project `b300-develop` -> shows only b300-develop
-  await view.select({ label: '按项目筛选' }, 'b300-develop')
-  assert.ok(view.find({ text: 'b300-develop' }))
-  assert.equal(view.find({ text: '核对 B300 8772 部署与算法文档对齐' }), null)
+  // 6. Filter by 0-conversation remote project `remoteB-develop` -> shows only remoteB-develop
+  await view.select({ label: '按项目筛选' }, 'remoteB-develop')
+  assert.ok(view.find({ text: 'remoteB-develop' }))
+  assert.equal(view.find({ text: '核对示例项目部署文档' }), null)
 
   // 7. Reset host/project filters and search for remote project name
   await view.select({ label: '按项目筛选' }, '__all__')
   await view.select({ label: '按主机筛选' }, '__all__')
-  await view.type({ label: '搜索任务' }, 'b300-develop')
-  assert.ok(view.find({ text: 'b300-develop' }))
-  assert.equal(view.find({ text: '核对 B300 8772 部署与算法文档对齐' }), null)
+  await view.type({ label: '搜索任务' }, 'remoteB-develop')
+  assert.ok(view.find({ text: 'remoteB-develop' }))
+  assert.equal(view.find({ text: '核对示例项目部署文档' }), null)
   assert.equal(view.find({ text: '本机巡检历史对话 #1' }), null)
 
   assert.deepEqual(view.errors, [])
@@ -1202,9 +1252,9 @@ test('v0.3.1: 监控中 renders host-grouped remote projects (including 0-conver
 
 test('decision prompts keep routes, paths and commands while hiding handles', async () => {
   const snapshot = sampleFullStackSnapshot()
-  snapshot.botItems[0].question = '确认 /review /data/ckpt /api/v1/chat term_abc'
+  snapshot.botItems[0].question = '确认 /review /example/data /api/v1/chat term_abc'
   view = await mount(panel, { host: mockHost({ requests: { 'monitor.getSnapshot': () => snapshot } }) })
-  assert.ok(view.find({ text: '确认 /review /data/ckpt /api/v1/chat' }))
+  assert.ok(view.find({ text: '确认 /review /example/data /api/v1/chat' }))
   assert.ok(view.find({ text: '正常运行中' }))
 })
 
@@ -1216,7 +1266,7 @@ test('follow-up body opens details, and only details can reopen a closed source 
   const host = mockHost({ requests: {
     'monitor.getSnapshot': () => snapshot,
     'monitor.focusTask': input => {
-      assert.equal(input.sourceBot, 'Workerr')
+      assert.equal(input.sourceBot, 'HelperBot')
       assert.equal(input.sessionId, 'origin')
       reopens.push(Boolean(input.reopen))
       return { ok: Boolean(input.reopen), workspaceOpened: Boolean(input.reopen), terminalFocused: false,
@@ -1259,7 +1309,7 @@ test('a follow-up without a source keeps its detail body and disappears when clo
 
 test('continuing tasks show four, pin first, expand, focus, complete, undo and manually rejoin', async () => {
   const snapshot = sampleFullStackSnapshot()
-  const row = snapshot.tasks.find(t => t.id === 'cli:env-h800:sess-remote')!
+  const row = snapshot.tasks.find(t => t.id === 'cli:env-remoteA:sess-remote')!
   snapshot.botItems = []
   snapshot.tasks = Array.from({ length: 6 }, (_, i) => ({
     ...row, id: 'next-' + i, sessionId: 'chat-' + i, title: '继续会话' + i, progress: null,
@@ -1370,7 +1420,7 @@ test('structured failures, retries, estimate push and undo lifecycle keep feedba
   assert.ok(view.find({ text: '总结服务暂不可用' }))
   assert.equal(view.find({ testId: 'monitor:undo' }), null)
   await press('track')
-  assert.ok(view.find({ text: /已标为完成 · B300/ }))
+  assert.ok(view.find({ text: /已标为完成 · 两种示例/ }))
   await view.post('monitor.snapshot', { ...snapshot })
   await view.post('monitor.snapshot', { ...snapshot, tasks: [] })
   assert.equal(view.find({ testId: 'monitor:undo' }), null)

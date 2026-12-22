@@ -169,6 +169,11 @@ const PLAN_LIST_TOOLS = new Set([
 const TASK_CREATE_TOOLS = new Set(['taskcreate', 'task_create'])
 const TASK_UPDATE_TOOLS = new Set(['taskupdate', 'task_update'])
 
+// The journal projection and live hooks must accept exactly the same aliases.
+export const planTools = {
+  snapshots: [...PLAN_LIST_TOOLS], creates: [...TASK_CREATE_TOOLS], updates: [...TASK_UPDATE_TOOLS]
+}
+
 export function isProgressTool(toolName: string): boolean {
   const normalized = normalizeToolName(toolName)
   return (
